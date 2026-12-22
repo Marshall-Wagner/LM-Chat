@@ -1,0 +1,18 @@
+node_modules
+dist
+.ai-code-buddy
+
+# logs
+npm-debug.log*
+*.log
+
+# tauri build output
+src-tauri/target
+
+# editor / OS
+.DS_Store
+Thumbs.db
+
+# local data (encrypted DB lives here at runtime)
+*.db-wal
+*.db-shm

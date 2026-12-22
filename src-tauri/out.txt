@@ -1,0 +1,4 @@
+[lmchat] run() start
+[lmchat] setup hook entered
+[lmchat] opening db
+[lmchat] loading crypto
