@@ -130,6 +130,10 @@ export const getToolSchemas = () => invoke<unknown[]>('get_tool_schemas');
 export const detectContextSize = (model: string, providerMetadata?: number | null) =>
   invoke<number>('detect_context_size', { model, providerMetadata: providerMetadata ?? null });
 
+/** Manual per-model context override; pass 0 to clear it. */
+export const setContextOverride = (model: string, tokens: number) =>
+  invoke<void>('set_context_override', { model, tokens });
+
 export const trimMessages = (messages: string[], budgetTokens: number, reserveForReply: number) =>
   invoke<number[]>('trim_messages', { messages, budgetTokens, reserveForReply });
 

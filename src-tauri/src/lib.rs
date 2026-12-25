@@ -401,6 +401,20 @@ fn detect_context_size(model: String, provider_metadata: Option<usize>) -> usize
     context::detect_context_size(&model, provider_metadata)
 }
 
+/// Manual per-model context-window override. `tokens == 0` clears the override
+/// so automatic detection applies again. Stored in settings as
+/// `ctx_override:<model id>`.
+#[tauri::command]
+fn set_context_override(state: State<'_, AppState>, model: String, tokens: usize) -> Result<(), String> {
+    let db = state.db.lock().unwrap();
+    if tokens == 0 {
+        db.set_setting(&format!("ctx_override:{model}"), "")?;
+    } else {
+        db.set_setting(&format!("ctx_override:{model}"), &tokens.to_string())?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn trim_messages(messages: Vec<String>, budget_tokens: usize, reserve_for_reply: usize) -> Vec<usize> {
     context::trim_to_budget(&messages, budget_tokens, reserve_for_reply)
@@ -452,6 +466,7 @@ pub fn run() {
             run_image_tool,
             get_tool_schemas,
             detect_context_size,
+            set_context_override,
             trim_messages,
         ])
         .run(tauri::generate_context!())

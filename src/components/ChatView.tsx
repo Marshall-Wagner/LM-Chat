@@ -7,9 +7,11 @@ import {
   chatSend,
   detectContextSize,
   fetchModels,
+  getSetting,
   listMessages,
   onChatChunk,
   onFallback,
+  setContextOverride,
   trimMessages,
 } from '../lib/api';
 import { PRESETS } from '../lib/presets';
@@ -70,12 +72,44 @@ export default function ChatView({ conversation, providers, onToast }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [providerId, providers]);
 
-  // ---- context size detection ----
+  // ---- context size detection (manual override wins) ----
+  const [ctxOverridden, setCtxOverridden] = useState(false);
   useEffect(() => {
     if (!model) return;
     const meta = models.find((m) => m.id === model)?.context_length ?? null;
-    detectContextSize(model, meta).then(setCtxSize).catch(() => setCtxSize(8192));
+    getSetting(`ctx_override:${model}`)
+      .then((v) => {
+        const n = v ? parseInt(v, 10) : 0;
+        if (n > 0) {
+          setCtxOverridden(true);
+          setCtxSize(n);
+          return null;
+        }
+        return detectContextSize(model, meta).then(setCtxSize);
+      })
+      .catch(() => setCtxSize(8192));
   }, [model, models]);
+
+  const editCtxSize = async () => {
+    const cur = window.prompt(
+      'Context window size in tokens (0 = auto-detect):',
+      String(ctxSize)
+    );
+    if (cur === null) return;
+    const n = parseInt(cur.replace(/[^\d]/g, ''), 10);
+    if (Number.isNaN(n) || n < 0) {
+      onToast('err', 'Enter a number of tokens (e.g. 32768).');
+      return;
+    }
+    try {
+      await setContextOverride(model, n);
+      setCtxSize(n > 0 ? n : 8192);
+      setCtxOverridden(n > 0);
+      onToast('ok', n > 0 ? `Context override set to ${n.toLocaleString()} tokens for ${model}.` : 'Context override cleared — auto-detect active.');
+    } catch (e) {
+      onToast('err', String(e));
+    }
+  };
 
   // ---- auto scroll ----
   useEffect(() => {
@@ -247,10 +281,15 @@ export default function ChatView({ conversation, providers, onToast }: Props) {
           {temperature.toFixed(1)}
         </label>
 
-        <div className="context-meter" title={`Estimated ${usedTokens} / ${ctxSize} tokens`}>
+        <div
+          className="context-meter"
+          onClick={() => model && editCtxSize()}
+          title={`Estimated ${usedTokens} / ${ctxSize} tokens${ctxOverridden ? ' (manual override)' : ''} — click to set the context window manually`}
+          style={{ cursor: 'pointer' }}
+        >
           <span>{pct}%</span>
           <div className="meter-bar"><div className={`meter-fill ${meterClass}`} style={{ width: `${pct}%` }} /></div>
-          <span className="mono">{fmt(ctxSize)}</span>
+          <span className="mono">{fmt(ctxSize)}{ctxOverridden ? '⬤' : ''}</span>
         </div>
       </div>
 

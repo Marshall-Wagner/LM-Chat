@@ -60,7 +60,49 @@ pub async fn fetch_models(base_url: &str, api_key: &str) -> Result<Vec<ModelInfo
         }
     }
 
+    // 3) LM Studio metadata: /api/v0/models carries loaded-model context_length,
+    //    /v1/models can carry max_context_length / n_ctx (newer builds).
+    for m in &body_data(&body) {
+        let id = m.get("id").and_then(|i| i.as_str()).unwrap_or("");
+        let ctx = m
+            .get("max_context_length")
+            .or_else(|| m.get("context_length"))
+            .or_else(|| m.get("n_ctx"))
+            .and_then(|c| c.as_u64())
+            .map(|c| c as usize)
+            .filter(|c| *c > 0);
+        if let Some(entry) = models.iter_mut().find(|e| e.id == id) {
+            if entry.context_length.is_none() {
+                entry.context_length = ctx;
+            }
+        }
+    }
+
+    let lms_url = format!("{}/api/v0/models", base_url.trim_end_matches('/'));
+    if let Ok(lms_resp) = client.get(&lms_url).send().await {
+        if let Ok(lms_body) = lms_resp.json::<Value>().await {
+            if let Some(data) = lms_body.get("data").and_then(|d| d.as_array()) {
+                for m in data {
+                    let id = m.get("id").and_then(|i| i.as_str()).unwrap_or("");
+                    let ctx = m.get("context_length").and_then(|c| c.as_u64()).map(|c| c as usize);
+                    if let Some(entry) = models.iter_mut().find(|e| e.id == id) {
+                        if entry.context_length.is_none() {
+                            entry.context_length = ctx;
+                        }
+                    } else if !id.is_empty() && ctx.is_some() {
+                        models.push(ModelInfo { id: id.to_string(), context_length: ctx });
+                    }
+                }
+            }
+        }
+    }
+
     Ok(models)
+}
+
+/// Convenience: the `data` array of an OpenAI-style models response.
+fn body_data(body: &Value) -> Vec<Value> {
+    body.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default()
 }
 
 /// Test connectivity: fetch models and report count.
