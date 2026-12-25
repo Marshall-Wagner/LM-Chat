@@ -88,6 +88,26 @@ export const updateConversation = (
     temperature: temperature ?? 0.7,
   });
 
+/** Patch selected conversation fields without touching the rest. */
+export const patchConversation = (
+  id: number,
+  patch: {
+    title?: string | null;
+    systemPrompt?: string | null;
+    providerId?: number | null;
+    model?: string | null;
+    temperature?: number | null;
+  }
+) =>
+  invoke<void>('patch_conversation', {
+    id,
+    title: patch.title ?? null,
+    systemPrompt: patch.systemPrompt ?? null,
+    providerId: patch.providerId ?? null,
+    model: patch.model ?? null,
+    temperature: patch.temperature ?? null,
+  });
+
 export const deleteConversation = (id: number) => invoke<void>('delete_conversation', { id });
 
 // ---- message commands ----

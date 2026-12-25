@@ -112,6 +112,28 @@ fn update_conversation(
     state.db.lock().unwrap().update_conversation(id, &title, &enc_val, provider_id, model.as_deref(), temperature)
 }
 
+/// Patch selected conversation fields; only the `Some` values are written.
+#[tauri::command]
+fn patch_conversation(
+    state: State<AppState>,
+    id: i64,
+    title: Option<String>,
+    system_prompt: Option<String>,
+    provider_id: Option<i64>,
+    model: Option<String>,
+    temperature: Option<f64>,
+) -> Result<(), String> {
+    let sp_enc = system_prompt.as_deref().map(|s| enc(&state, s));
+    state.db.lock().unwrap().patch_conversation(
+        id,
+        title.as_deref(),
+        sp_enc.as_deref(),
+        provider_id,
+        model.as_deref(),
+        temperature,
+    )
+}
+
 #[tauri::command]
 fn delete_conversation(state: State<AppState>, id: i64) -> Result<(), String> {
     state.db.lock().unwrap().delete_conversation(id)
@@ -452,6 +474,7 @@ pub fn run() {
             list_conversations,
             add_conversation,
             update_conversation,
+            patch_conversation,
             delete_conversation,
             list_messages,
             add_message,

@@ -315,6 +315,44 @@ impl Db {
         Ok(())
     }
 
+    /// Update only the fields given (None = leave unchanged).
+    pub fn patch_conversation(
+        &self,
+        id: i64,
+        title: Option<&str>,
+        system_prompt_enc: Option<&str>,
+        provider_id: Option<i64>,
+        model: Option<&str>,
+        temperature: Option<f64>,
+    ) -> Result<(), String> {
+        if let Some(t) = title {
+            self.conn
+                .execute("UPDATE conversations SET title=?1 WHERE id=?2", params![t, id])
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(sp) = system_prompt_enc {
+            self.conn
+                .execute("UPDATE conversations SET system_prompt_enc=?1 WHERE id=?2", params![sp, id])
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(pid) = provider_id {
+            self.conn
+                .execute("UPDATE conversations SET provider_id=?1 WHERE id=?2", params![pid, id])
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(m) = model {
+            self.conn
+                .execute("UPDATE conversations SET model=?1 WHERE id=?2", params![m, id])
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(temp) = temperature {
+            self.conn
+                .execute("UPDATE conversations SET temperature=?1 WHERE id=?2", params![temp, id])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     pub fn delete_conversation(&self, id: i64) -> Result<(), String> {
         self.conn.execute("DELETE FROM messages WHERE conversation_id=?1", params![id]).map_err(|e| e.to_string())?;
         self.conn.execute("DELETE FROM conversations WHERE id=?1", params![id]).map_err(|e| e.to_string())?;

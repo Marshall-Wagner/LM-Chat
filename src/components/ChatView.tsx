@@ -11,10 +11,19 @@ import {
   listMessages,
   onChatChunk,
   onFallback,
+  patchConversation,
   setContextOverride,
+  setSetting,
   trimMessages,
 } from '../lib/api';
 import { PRESETS } from '../lib/presets';
+import {
+  DEFAULT_CONTEXT,
+  DEFAULT_PRESET,
+  DEFAULT_SYSTEM_PROMPT,
+  DEFAULT_TEMPERATURE,
+  isDefaultTemperature,
+} from '../lib/defaults';
 
 interface Props {
   conversation: ConversationRow;
@@ -35,16 +44,61 @@ export default function ChatView({ conversation, providers, onToast }: Props) {
   const [providerId, setProviderId] = useState<number>(
     conversation.provider_id ?? providers[0]?.id ?? -1
   );
-  const [temperature, setTemperature] = useState(conversation.temperature ?? 0.7);
-  const [systemPrompt, setSystemPrompt] = useState('');
-  const [presetId, setPresetId] = useState('general');
+  const [temperature, setTemperature] = useState(conversation.temperature ?? DEFAULT_TEMPERATURE);
+  const [systemPrompt, setSystemPrompt] = useState(DEFAULT_SYSTEM_PROMPT);
+  const [presetId, setPresetId] = useState(DEFAULT_PRESET);
 
   // attachments: base64 data URLs (v1: appended to the message text as markdown)
   const [attachments, setAttachments] = useState<string[]>([]);
 
-  const [ctxSize, setCtxSize] = useState(8192);
+  const [ctxSize, setCtxSize] = useState(DEFAULT_CONTEXT);
   const scrollRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+
+  // lock: freeze provider/model/temperature/presets against accidental edits.
+  // Persisted as a chat setting (key `lock:<id>`); model & temperature changes
+  // also persist per chat (chat_settings table).
+  const [locked, setLocked] = useState(false);
+  useEffect(() => {
+    getSetting(`lock:${conversation.id}`)
+      .then((v) => setLocked(v === '1'))
+      .catch(() => setLocked(false));
+  }, [conversation.id]);
+
+  const toggleLock = () => {
+    const next = !locked;
+    setLocked(next);
+    setSetting(`lock:${conversation.id}`, next ? '1' : '0').catch(() => undefined);
+    onToast('info', next ? '🔒 Chat controls locked.' : '🔓 Chat controls unlocked.');
+  };
+
+  const resetDefaults = () => {
+    setTemperature(DEFAULT_TEMPERATURE);
+    setSystemPrompt(DEFAULT_SYSTEM_PROMPT);
+    setPresetId(DEFAULT_PRESET);
+    setCtxSize(DEFAULT_CONTEXT);
+    setCtxOverridden(false);
+    setContextOverride(model, 0).catch(() => undefined);
+    onToast('ok', 'Reset to defaults.');
+  };
+
+  const changeTemperature = (t: number) => {
+    if (locked) return;
+    setTemperature(t);
+    patchConversation(conversation.id, { temperature: t }).catch(() => undefined);
+  };
+
+  const changeProvider = (id: number) => {
+    if (locked) return;
+    setProviderId(id);
+    patchConversation(conversation.id, { providerId: id }).catch(() => undefined);
+  };
+
+  const changeModel = (m: string) => {
+    if (locked) return;
+    setModel(m);
+    patchConversation(conversation.id, { model: m }).catch(() => undefined);
+  };
 
   // ---- load history + models ----
   useEffect(() => {
@@ -61,16 +115,40 @@ export default function ChatView({ conversation, providers, onToast }: Props) {
     if (providerId < 0) return;
     const p = providers.find((x) => x.id === providerId);
     if (!p) return;
-    fetchModels(p.base_url, '')
-      .then((ms) => {
-        setModels(ms);
-        if (ms.length > 0 && !ms.some((m) => m.id === model)) {
-          setModel(conversation.model ?? ms[0].id);
+    let cancelled = false;
+    (async () => {
+      // Try up to twice — LM Studio can take a moment to respond, and the
+      // previous silent catch left the chat stuck on "no models loaded".
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const ms = await fetchModels(p.base_url, '');
+          if (!cancelled) {
+            setModels(ms);
+            if (ms.length > 0 && !ms.some((m) => m.id === model)) {
+              setModel(conversation.model ?? ms[0].id);
+            }
+          }
+          lastErr = null;
+          break;
+        } catch (e) {
+          lastErr = e;
+          setModels([]);
+          await new Promise((r) => setTimeout(r, 800));
         }
-      })
-      .catch(() => setModels([]));
+      }
+      if (lastErr && !cancelled) {
+        onToast(
+          'err',
+          `Could not load models from ${p.name}: ${String(lastErr instanceof Error ? lastErr.message : lastErr)}`
+        );
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [providerId, providers]);
+  }, [providerId, conversation.id]);
 
   // ---- context size detection (manual override wins) ----
   const [ctxOverridden, setCtxOverridden] = useState(false);
@@ -244,14 +322,24 @@ export default function ChatView({ conversation, providers, onToast }: Props) {
   return (
     <>
       <div className="chat-header">
-        <select value={providerId} onChange={(e) => setProviderId(Number(e.target.value))}>
+        <select
+          value={providerId}
+          onChange={(e) => changeProvider(Number(e.target.value))}
+          disabled={locked}
+          title={locked ? 'Chat controls are locked — click 🔒 to unlock' : 'Provider'}
+        >
           {providers.length === 0 && <option value={-1}>No providers — open Settings</option>}
           {providers.map((p) => (
             <option key={p.id} value={p.id}>{p.name}</option>
           ))}
         </select>
 
-        <select value={model} onChange={(e) => setModel(e.target.value)}>
+        <select
+          value={model}
+          onChange={(e) => changeModel(e.target.value)}
+          disabled={locked || models.length === 0}
+          title={locked ? 'Chat controls are locked — click 🔒 to unlock' : 'Model'}
+        >
           {models.length === 0 && <option value="">— no models loaded —</option>}
           {models.map((m) => (
             <option key={m.id} value={m.id}>{m.id}</option>
@@ -262,9 +350,10 @@ export default function ChatView({ conversation, providers, onToast }: Props) {
           {PRESETS.map((p) => (
             <span
               key={p.id}
-              className={`chip ${presetId === p.id ? 'active' : ''}`}
-              onClick={() => applyPreset(p.id)}
-              title={p.systemPrompt || 'Default assistant'}
+              className={`chip ${presetId === p.id ? 'active' : ''} ${locked ? 'disabled' : ''}`}
+              onClick={() => !locked && applyPreset(p.id)}
+              title={locked ? 'Chat controls are locked — click 🔒 to unlock' : (p.systemPrompt || 'Default assistant')}
+              style={locked ? { opacity: 0.5, cursor: 'not-allowed' } : undefined}
             >
               {p.icon} {p.name}
             </span>
@@ -275,11 +364,30 @@ export default function ChatView({ conversation, providers, onToast }: Props) {
           temp
           <input
             type="range" min={0} max={2} step={0.1} value={temperature}
-            onChange={(e) => setTemperature(Number(e.target.value))}
+            onChange={(e) => changeTemperature(Number(e.target.value))}
+            disabled={locked}
             style={{ width: 80 }}
           />
           {temperature.toFixed(1)}
+          {isDefaultTemperature(temperature) ? '' : ' *'}
         </label>
+
+        <div style={{ display: 'flex', gap: 4, alignItems: 'center' }} title={locked ? 'Unlock chat controls (provider, model, presets, temperature)' : 'Lock chat controls (provider, model, presets, temperature)'}>
+          <button
+            className="small"
+            onClick={toggleLock}
+            style={locked ? { borderColor: 'var(--accent)', color: 'var(--accent)' } : undefined}
+          >
+            {locked ? '🔒' : '🔓'}
+          </button>
+          <button
+            className="small"
+            onClick={resetDefaults}
+            title="Reset temperature, system prompt and context size to defaults"
+          >
+            ↺
+          </button>
+        </div>
 
         <div
           className="context-meter"
