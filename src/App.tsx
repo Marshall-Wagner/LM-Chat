@@ -3,6 +3,7 @@ import ChatView from './components/ChatView';
 import SettingsView from './components/SettingsView';
 import LockScreen from './components/LockScreen';
 import { ToastStack, useToasts } from './components/Toasts';
+import ErrorBoundary from './components/ErrorBoundary';
 import { ConversationRow, ProviderRow, addConversation, deleteConversation, listConversations, listProviders, vault_status } from './lib/api';
 
 type View = 'chat' | 'settings';
@@ -120,7 +121,9 @@ export default function App() {
       <main className="main">
         {view === 'settings' || !active ? (
           view === 'settings' ? (
-            <SettingsView onToast={onToast} />
+            <ErrorBoundary name="Settings">
+              <SettingsView onToast={onToast} />
+            </ErrorBoundary>
           ) : (
             <div className="empty-state">
               <div style={{ fontSize: 40 }}>🔐</div>
@@ -129,7 +132,9 @@ export default function App() {
             </div>
           )
         ) : (
-          <ChatView conversation={active} providers={providers} onToast={onToast} />
+          <ErrorBoundary name="Chat" key={active.id}>
+            <ChatView conversation={active} providers={providers} onToast={onToast} />
+          </ErrorBoundary>
         )}
       </main>
 
