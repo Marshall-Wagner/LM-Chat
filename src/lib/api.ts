@@ -58,6 +58,8 @@ export const updateProvider = (id: number, name: string, baseUrl: string, apiKey
 
 export const deleteProvider = (id: number) => invoke<void>('delete_provider', { id });
 
+export const providerApiKey = (id: number) => invoke<string>('provider_api_key', { id });
+
 export const testConnection = (baseUrl: string, apiKey: string) =>
   invoke<number>('test_connection', { baseUrl, apiKey });
 

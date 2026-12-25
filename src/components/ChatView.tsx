@@ -12,6 +12,7 @@ import {
   onChatChunk,
   onFallback,
   patchConversation,
+  providerApiKey,
   setContextOverride,
   setSetting,
   trimMessages,
@@ -120,9 +121,17 @@ export default function ChatView({ conversation, providers, onToast }: Props) {
       // Try up to twice — LM Studio can take a moment to respond, and the
       // previous silent catch left the chat stuck on "no models loaded".
       let lastErr: unknown = null;
+      // Use the provider's saved (possibly encrypted) API key — needed when
+      // the LM Studio server requires an auth token (LAN setups).
+      let key = '';
+      try {
+        key = await providerApiKey(p.id);
+      } catch {
+        key = '';
+      }
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          const ms = await fetchModels(p.base_url, '');
+          const ms = await fetchModels(p.base_url, key);
           if (!cancelled) {
             setModels(ms);
             if (ms.length > 0 && !ms.some((m) => m.id === model)) {

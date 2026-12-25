@@ -67,12 +67,36 @@ fn update_provider(
     kind: String,
 ) -> Result<(), String> {
     let enc_val = enc(&state, &api_key);
-    state.db.lock().unwrap().update_provider(id, &name, &base_url, &enc_val, &kind)
+    // Blank key on an update means "keep the existing key" (the form shows a
+    // placeholder instead of the secret, so users often save without re-typing).
+    let existing = state.db.lock().unwrap().list_providers()?;
+    let final_val = if enc_val.is_empty() {
+        existing
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.api_key_enc.clone())
+            .unwrap_or_default()
+    } else {
+        enc_val
+    };
+    state.db.lock().unwrap().update_provider(id, &name, &base_url, &final_val, &kind)
 }
 
 #[tauri::command]
 fn delete_provider(state: State<AppState>, id: i64) -> Result<(), String> {
     state.db.lock().unwrap().delete_provider(id)
+}
+
+/// Return the decrypted API key for a provider so the frontend can use it
+/// for model listing / connection tests. Empty string when none is set.
+#[tauri::command]
+fn provider_api_key(state: State<AppState>, id: i64) -> Result<String, String> {
+    let providers = state.db.lock().unwrap().list_providers()?;
+    let p = providers
+        .iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| "provider not found".to_string())?;
+    Ok(dec(&state, &p.api_key_enc))
 }
 
 #[tauri::command]
@@ -469,6 +493,7 @@ pub fn run() {
             add_provider,
             update_provider,
             delete_provider,
+            provider_api_key,
             test_connection,
             fetch_models,
             list_conversations,

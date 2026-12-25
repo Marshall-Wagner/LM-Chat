@@ -12,6 +12,7 @@ import {
   vault_setup,
   vault_change,
   vault_disable,
+  providerApiKey,
 } from '../lib/api';
 
 interface Props {
@@ -132,6 +133,17 @@ export default function SettingsView({ onToast }: Props) {
     }
   };
 
+  // Test a saved provider using its stored (decrypted) API key.
+  const testSaved = async (p: ProviderRow) => {
+    let key = '';
+    try {
+      key = await providerApiKey(p.id);
+    } catch {
+      key = '';
+    }
+    await test(p.id, p.base_url, key);
+  };
+
   const moveFallback = async (idx: number, dir: -1 | 1) => {
     const order = fallbackOrder ? fallbackOrder.split(',').map(Number).filter((n) => !isNaN(n)) : providers.map((p) => p.id);
     const j = idx + dir;
@@ -177,7 +189,7 @@ export default function SettingsView({ onToast }: Props) {
             {testResult && testResult.id === p.id && (
               <span className={`badge ${testResult.ok ? 'ok' : 'err'}`}>{testResult.text}</span>
             )}
-            <button className="small" onClick={() => test(p.id, p.base_url, '')}>Test</button>
+            <button className="small" onClick={() => testSaved(p)}>Test</button>
             <button className="small" onClick={() => startEdit(p)}>Edit</button>
             <button className="small danger" onClick={() => remove(p)}>Delete</button>
           </div>
@@ -195,7 +207,7 @@ export default function SettingsView({ onToast }: Props) {
             </div>
             <div className="form-row">
               <label>API key</label>
-              <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="(optional — leave blank for LM Studio)" />
+              <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={editing && editing.id !== undefined && editing.id >= 0 ? '(saved — leave blank to keep, or type to change)' : '(optional — leave blank for LM Studio)'} />
             </div>
             <div className="form-row">
               <label>Type</label>
