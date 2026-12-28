@@ -5,6 +5,7 @@
 // longer exists.
 
 use crate::crypto::{self, Crypto, VaultKeys, Verified};
+use crate::cherry::{Chat, Translation};
 use crate::db::Db;
 
 const MIN_PASSPHRASE_LEN: usize = 4;
@@ -15,6 +16,17 @@ enum Key {
     /// Encryption is enabled but the passphrase has not been entered yet.
     Locked,
     Unlocked(Crypto),
+}
+
+impl Key {
+    fn enc(&self, plain: &str) -> Result<String, String> {
+        match self {
+            _ if plain.is_empty() => Ok(String::new()),
+            Key::Off => Ok(plain.to_string()),
+            Key::Locked => Err("the vault is locked".into()),
+            Key::Unlocked(c) => c.encrypt(plain),
+        }
+    }
 }
 
 pub struct Store {
@@ -37,12 +49,16 @@ impl Store {
     /// Prepare a sensitive value for storage. Fails rather than ever falling
     /// back to plaintext while encryption is enabled.
     pub fn enc(&self, plain: &str) -> Result<String, String> {
-        match &self.key {
-            _ if plain.is_empty() => Ok(String::new()),
-            Key::Off => Ok(plain.to_string()),
-            Key::Locked => Err("the vault is locked".into()),
-            Key::Unlocked(c) => c.encrypt(plain),
-        }
+        self.key.enc(plain)
+    }
+
+    /// Add chats from another program, given with their ids there. Returns how many were new.
+    pub fn import_chats(&mut self, chats: &[(String, Chat)]) -> Result<usize, String> {
+        self.db.import_chats(chats, |text| self.key.enc(text))
+    }
+
+    pub fn import_translations(&mut self, translations: &[Translation]) -> Result<usize, String> {
+        self.db.import_translations(translations, |text| self.key.enc(text))
     }
 
     /// Read back a value stored with `enc`.

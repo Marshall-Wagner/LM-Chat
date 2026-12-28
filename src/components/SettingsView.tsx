@@ -14,6 +14,7 @@ import {
   providerApiKey,
 } from '../lib/api';
 import { SERVICES } from '../lib/services';
+import CherryImport from './CherryImport';
 import CostsCard, { PriceFor } from './CostsCard';
 import FallbackModelCard from './FallbackModelCard';
 
@@ -22,12 +23,14 @@ interface Props {
   refreshProviders: () => Promise<void>;
   /** Set when the user came here to look at a price. */
   priceFor: PriceFor | null;
+  /** After chats or translations were imported */
+  onImported: () => void;
   onToast: (kind: 'info' | 'ok' | 'warn' | 'err', text: string) => void;
 }
 
 const KINDS = ['openai-compatible', 'lm-studio', 'ollama'];
 
-export default function SettingsView({ providers, refreshProviders, priceFor, onToast }: Props) {
+export default function SettingsView({ providers, refreshProviders, priceFor, onImported, onToast }: Props) {
   const [editing, setEditing] = useState<Partial<ProviderRow> | null>(null);
   const [fallbackOrder, setFallbackOrder] = useState<string>('');
   const [fallbackEnabled, setFallbackEnabled] = useState(false);
@@ -315,6 +318,7 @@ export default function SettingsView({ providers, refreshProviders, priceFor, on
 
       {providers.length > 0 && <FallbackModelCard providers={providers} onToast={onToast} />}
       <CostsCard key={priceFor ? `${priceFor.providerId} ${priceFor.model}` : ''} providers={providers} initial={priceFor} onToast={onToast} />
+      <CherryImport onImported={onImported} onToast={onToast} />
 
       <div className="card">
         <h3>Security</h3>

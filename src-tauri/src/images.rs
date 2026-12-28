@@ -54,6 +54,13 @@ pub fn bytes(data_url: &str) -> Result<Vec<u8>, String> {
     STANDARD.decode(b64).map_err(|e| e.to_string())
 }
 
+/// None if it is not a kind of image that chats can show and models can read.
+pub fn data_url(bytes: &[u8]) -> Option<String> {
+    use image::ImageFormat::{Gif, Jpeg, Png, WebP};
+    let format = image::guess_format(bytes).ok().filter(|f| [Png, Jpeg, Gif, WebP].contains(f))?;
+    Some(format!("data:{};base64,{}", format.to_mime_type(), STANDARD.encode(bytes)))
+}
+
 pub fn decode(data_url: &str) -> Result<DynamicImage, String> {
     image::load_from_memory(&bytes(data_url)?).map_err(|e| format!("could not read the image: {e}"))
 }

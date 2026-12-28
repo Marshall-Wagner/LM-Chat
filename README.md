@@ -8,6 +8,7 @@ A desktop chat app for LM Studio, Ollama, OpenAI, Z.ai, DeepSeek, OpenRouter and
 - Streaming replies with their speed, adjustable temperature, and image attachments for models that can see
 - Assistants: built-in ones, or your own with a name and system prompt
 - Translate: text from one language to another, with a history you can open on the right and a system prompt you can change
+- Import your chats and translations from Cherry Studio 2 (see below)
 - Agents: a built-in image editor and coder, or your own with a system prompt and a choice of tools. They can crop, resize, cover, blur, box, label and recolor a pasted screenshot. Editing happens on your computer
 - Agents can also read, search and change files and run PowerShell commands, if you tick those tools. They work in a folder you choose, and you approve every step. A command can reach files outside the folder, so read it before you allow it
 - Plan and Act: an agent first writes a plan without changing anything, then carries it out. Each mode can use its own provider and model (see below)
@@ -33,7 +34,9 @@ Type `/` in an agent task to see them. What you type after the name is passed on
 
 | Command | What it does |
 | --- | --- |
-| `/review` | Looks for bugs in uncommitted changes, or in what you name. Changes nothing |
+| `/review` | A quick look for bugs in uncommitted changes, or in what you name. Changes nothing |
+| `/code-review` | A thorough review of the same. The agent is told to read whole files and double-check each finding, so it takes longer and uses more tokens. Changes nothing |
+| `/security-review` | Looks for security holes in uncommitted changes, or in what you name. Changes nothing |
 | `/explain` | Explains the project, or what you name. Changes nothing |
 | `/fix` | Fixes what you describe, or what was found earlier in the chat |
 | `/test` | Runs the tests and fixes what fails |
@@ -51,6 +54,14 @@ With "Auto-approve safe steps", these run without asking, in the task's folder o
 - Commands made up only of ones known to just look, such as `Get-ChildItem`, `Get-Content`, `Select-String` and `git status` in an ordinary repository, and creating folders
 
 Everything else asks: changing or deleting existing files, running programs or scripts, anything outside the folder, and any command that can't be fully understood in advance. LM Chat decides this itself with PowerShell's parser. The model has no say in it.
+
+## Import from Cherry Studio
+
+LM Chat asks once whether to import if it finds Cherry Studio 2 on the computer. You can do it later, or again, under Settings.
+
+- Copied: chats with their titles, dates and pictures, and the translation history. If a message has several answers, only the one Cherry Studio shows
+- Not copied: thinking, tool steps, attached files other than pictures, agents, knowledge bases, notes, servers and API keys
+- Cherry Studio's data is only read. Importing again adds what is new since the last time. Chats you imported before are not updated
 
 ## Prerequisites
 

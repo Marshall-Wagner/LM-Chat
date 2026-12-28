@@ -727,7 +727,7 @@ export default function ChatView({
           kind={editor.kind}
           persona={editor.row}
           tools={tools}
-          isTaken={(name) => isBuiltIn(name) || ownCommands.some((c) => c.name === name && c.id !== editor.row?.id)}
+          isTaken={(name) => (isBuiltIn(name) && name !== editor.row?.name) || ownCommands.some((c) => c.name === name && c.id !== editor.row?.id)}
           onSaved={async (row) => {
             setEditor(null);
             await refreshPersonas();

@@ -1,5 +1,6 @@
 mod agent;
 mod agent_tools;
+mod cherry;
 mod context;
 mod crypto;
 mod db;
@@ -20,7 +21,7 @@ use folder_tools::{Answer, Approval, Folder};
 use futures_util::future::{Abortable, BoxFuture};
 use prices::{Price, PriceList};
 use runs::Runs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::{Emitter, Manager, State};
 
@@ -385,6 +386,82 @@ fn get_setting(state: State<AppState>, key: String) -> Result<Option<String>, St
 #[tauri::command]
 fn set_setting(state: State<AppState>, key: String, value: String) -> Result<(), String> {
     state.lock().unwrap().db.set_setting(&key, &value)
+}
+
+// Import from Cherry Studio
+
+#[derive(serde::Serialize)]
+struct CherryFound {
+    /// Its database file
+    path: String,
+    #[serde(flatten)]
+    found: cherry::Found,
+}
+
+/// See what could be imported, from this file or from where Cherry Studio usually keeps it.
+/// None if it is not there.
+#[tauri::command]
+async fn cherry_look(app: tauri::AppHandle, path: Option<String>) -> Result<Option<CherryFound>, String> {
+    in_background(move || {
+        let Some(path) = path.map(PathBuf::from).or_else(cherry::find) else { return Ok(None) };
+        let before = app.state::<AppState>().lock().unwrap().db.imported()?;
+        let found = cherry::Cherry::open(&path)?.look(&before)?;
+        Ok(Some(CherryFound { path: path.display().to_string(), found }))
+    })
+    .await
+}
+
+/// Let the user pick Cherry Studio's database. None if they cancel.
+#[tauri::command]
+async fn cherry_choose(window: tauri::WebviewWindow) -> Option<String> {
+    let picker = rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .set_title("Choose cherrystudio.sqlite, in the Data folder of Cherry Studio")
+        .add_filter("Cherry Studio database", &["sqlite"]);
+    Some(picker.pick_file().await?.path().display().to_string())
+}
+
+#[derive(serde::Serialize)]
+struct Imported {
+    chats: usize,
+    translations: usize,
+}
+
+#[tauri::command]
+async fn cherry_import(app: tauri::AppHandle, path: String, chats: bool, translations: bool) -> Result<Imported, String> {
+    in_background(move || {
+        let state = app.state::<AppState>();
+        let cherry = cherry::Cherry::open(Path::new(&path))?;
+        let before = state.lock().unwrap().db.imported()?;
+        let mut done = Imported { chats: 0, translations: 0 };
+        if translations {
+            done.translations = state.lock().unwrap().import_translations(&cherry.translations()?)?;
+        }
+        if chats {
+            let ids: Vec<String> = cherry.chats()?.into_iter().filter(|id| !before.contains(id)).collect();
+            let (mut batch, mut size) = (Vec::new(), 0);
+            for (i, id) in ids.iter().enumerate() {
+                // `look` told the user about chats that can't be read.
+                if let Ok(Some(chat)) = cherry.chat(id, true) {
+                    size += chat.messages.iter().map(|m| m.text.len()).sum::<usize>();
+                    batch.push((id.clone(), chat));
+                }
+                // Saving each one on its own would be slow, all at once could need a lot of memory.
+                if batch.len() == 50 || size > 32 * 1024 * 1024 || i + 1 == ids.len() {
+                    done.chats += state.lock().unwrap().import_chats(&batch)?;
+                    (batch, size) = (Vec::new(), 0);
+                    let _ = app.emit("import-progress", serde_json::json!({ "done": i + 1, "total": ids.len() }));
+                }
+            }
+        }
+        Ok(done)
+    })
+    .await
+}
+
+/// For work that would freeze the window.
+async fn in_background<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work).await.map_err(|e| e.to_string())?
 }
 
 // Vault
@@ -982,6 +1059,9 @@ pub fn run() {
             add_message,
             get_setting,
             set_setting,
+            cherry_look,
+            cherry_choose,
+            cherry_import,
             vault_status,
             vault_setup,
             vault_unlock,

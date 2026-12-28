@@ -5,21 +5,26 @@ import TranslateView from './components/TranslateView';
 import LockScreen from './components/LockScreen';
 import { ToastStack, useToasts } from './components/Toasts';
 import { PriceFor } from './components/CostsCard';
+import { CherryDialog } from './components/CherryImport';
 import ErrorBoundary from './components/ErrorBoundary';
 import {
+  CherryFound,
   ConversationRow,
   Mode,
   PersonaRow,
   ProviderRow,
   ToolInfo,
   addConversation,
+  cherryLook,
   deleteConversation,
+  getSetting,
   listConversations,
   listPersonas,
   listProviders,
   listTools,
   patchConversation,
   setPlanModel,
+  setSetting,
   vault_status,
 } from './lib/api';
 import { AGENTS, ASSISTANTS, toPersona } from './lib/presets';
@@ -65,6 +70,10 @@ export default function App() {
   const [translatorUsed, setTranslatorUsed] = useState(false);
   const [priceFor, setPriceFor] = useState<PriceFor | null>(null);
   const [renaming, setRenaming] = useState<{ id: number; title: string } | null>(null);
+  /** What Cherry Studio has, while the user is asked whether to import it. */
+  const [cherry, setCherry] = useState<CherryFound | null>(null);
+  /** Goes up after an import, so that lists are read again. */
+  const [imports, setImports] = useState(0);
   // null until we know whether a passphrase is needed
   const [locked, setLocked] = useState<boolean | null>(null);
 
@@ -100,6 +109,25 @@ export default function App() {
     refreshConversations();
     refreshPersonas();
   }, [locked, refreshProviders, refreshConversations, refreshPersonas]);
+
+  // Offer the import once. If looking fails, the user can still try it in Settings.
+  useEffect(() => {
+    if (locked !== false) return;
+    getSetting('cherry_asked')
+      .then(async (asked) => {
+        const found = asked ? null : await cherryLook();
+        if (found && found.chats + found.translations > 0) setCherry(found);
+      })
+      .catch(() => undefined);
+  }, [locked]);
+  const closeCherry = useCallback(() => {
+    setCherry(null);
+    setSetting('cherry_asked', '1').catch((e) => onToast('err', String(e)));
+  }, [onToast]);
+  const imported = useCallback(() => {
+    setImports((n) => n + 1);
+    refreshConversations();
+  }, [refreshConversations]);
 
   if (locked === null) return <ToastStack toasts={toasts} onDismiss={dismiss} />;
   if (locked) {
@@ -246,7 +274,7 @@ export default function App() {
 
       {translatorUsed && (
         <ErrorBoundary name="Translate">
-          <TranslateView hidden={view !== 'translate'} providers={providers} onToast={onToast} />
+          <TranslateView hidden={view !== 'translate'} imports={imports} providers={providers} onToast={onToast} />
         </ErrorBoundary>
       )}
 
@@ -254,7 +282,7 @@ export default function App() {
         <main className="main">
           {view === 'settings' ? (
             <ErrorBoundary name="Settings" key="settings">
-              <SettingsView providers={providers} refreshProviders={refreshProviders} priceFor={priceFor} onToast={onToast} />
+              <SettingsView providers={providers} refreshProviders={refreshProviders} priceFor={priceFor} onImported={imported} onToast={onToast} />
             </ErrorBoundary>
           ) : active ? (
             <ErrorBoundary name={text.heading} key={active.id}>
@@ -285,6 +313,7 @@ export default function App() {
         </main>
       )}
 
+      {cherry && <CherryDialog found={cherry} first onImported={imported} onClose={closeCherry} onToast={onToast} />}
       <ToastStack toasts={toasts} onDismiss={dismiss} />
     </div>
   );

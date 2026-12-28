@@ -238,6 +238,31 @@ export const listMessages = (conversationId: number) =>
 export const addMessage = (conversationId: number, role: string, content: string) =>
   invoke<number>('add_message', { conversationId, role, content });
 
+// Import from Cherry Studio
+
+export interface CherryFound {
+  /** Its database file */
+  path: string;
+  chats: number;
+  translations: number;
+  /** Imported earlier */
+  before: number;
+  /** Chats that can't be read */
+  unreadable: number;
+}
+
+/** Without a path it looks where Cherry Studio usually keeps its data. null if there is nothing. */
+export const cherryLook = (path?: string) => invoke<CherryFound | null>('cherry_look', { path });
+
+/** null if the user cancels. */
+export const cherryChoose = () => invoke<string | null>('cherry_choose');
+
+export const cherryImport = (path: string, chats: boolean, translations: boolean) =>
+  invoke<{ chats: number; translations: number }>('cherry_import', { path, chats, translations });
+
+export const onImportProgress = (cb: (e: { done: number; total: number }) => void): Promise<UnlistenFn> =>
+  listen<{ done: number; total: number }>('import-progress', (e) => cb(e.payload));
+
 // Settings
 
 export const getSetting = (key: string) => invoke<string | null>('get_setting', { key });

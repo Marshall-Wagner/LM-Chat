@@ -1,9 +1,11 @@
 // SQLite storage layer. When the vault is enabled, the columns in `SENSITIVE`
 // hold AES-256-GCM ciphertext produced by `crypto::Crypto`; otherwise plaintext.
 
+use crate::cherry::{Chat, Translation};
 use crate::crypto::{looks_encrypted, Crypto};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 pub struct Db {
     conn: Connection,
@@ -148,6 +150,10 @@ impl Db {
                 source_enc TEXT NOT NULL,
                 result_enc TEXT NOT NULL,
                 created_at INTEGER NOT NULL
+            );
+            -- Ids that imported chats and translations had in the other program
+            CREATE TABLE IF NOT EXISTS imported (
+                id TEXT PRIMARY KEY
             );
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
@@ -536,7 +542,7 @@ impl Db {
     pub fn list_translations(&self) -> Result<Vec<TranslationRow>, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, source_lang, target_lang, source_enc, result_enc, created_at FROM translations ORDER BY id DESC")
+            .prepare("SELECT id, source_lang, target_lang, source_enc, result_enc, created_at FROM translations ORDER BY created_at DESC, id DESC")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
@@ -573,6 +579,59 @@ impl Db {
             .execute("DELETE FROM translations WHERE ?1 IS NULL OR id=?1", params![id])
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    // Import
+
+    /// Ids of everything that was imported, also of what the user deleted since.
+    pub fn imported(&self) -> Result<HashSet<String>, String> {
+        let mut stmt = self.conn.prepare("SELECT id FROM imported").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| r.get(0)).map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    }
+
+    /// Adds all of them or, after an error, none. Skips those that were imported before.
+    /// Returns how many were new.
+    pub fn import_chats(&mut self, chats: &[(String, Chat)], enc: impl Fn(&str) -> Result<String, String>) -> Result<usize, String> {
+        let sql_err = |e: rusqlite::Error| e.to_string();
+        let tx = self.conn.transaction().map_err(sql_err)?;
+        let mut new = 0;
+        for (id, chat) in chats {
+            if tx.execute("INSERT OR IGNORE INTO imported (id) VALUES (?1)", params![id]).map_err(sql_err)? == 0 {
+                continue;
+            }
+            new += 1;
+            tx.execute("INSERT INTO conversations (title, created_at) VALUES (?1, ?2)", params![chat.title, chat.created_at]).map_err(sql_err)?;
+            let conversation_id = tx.last_insert_rowid();
+            let mut add = tx
+                .prepare_cached("INSERT INTO messages (conversation_id, role, content_enc, created_at) VALUES (?1, ?2, ?3, ?4)")
+                .map_err(sql_err)?;
+            for m in &chat.messages {
+                add.execute(params![conversation_id, m.role, enc(&m.text)?, m.created_at]).map_err(sql_err)?;
+            }
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(new)
+    }
+
+    /// Like `import_chats`.
+    pub fn import_translations(&mut self, translations: &[Translation], enc: impl Fn(&str) -> Result<String, String>) -> Result<usize, String> {
+        let sql_err = |e: rusqlite::Error| e.to_string();
+        let tx = self.conn.transaction().map_err(sql_err)?;
+        let mut new = 0;
+        for t in translations {
+            if tx.execute("INSERT OR IGNORE INTO imported (id) VALUES (?1)", params![t.id]).map_err(sql_err)? == 0 {
+                continue;
+            }
+            new += 1;
+            tx.execute(
+                "INSERT INTO translations (source_lang, target_lang, source_enc, result_enc, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![t.source_lang, t.target_lang, enc(&t.source)?, enc(&t.result)?, t.created_at],
+            )
+            .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(new)
     }
 
     // Settings

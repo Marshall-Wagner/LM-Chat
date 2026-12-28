@@ -23,6 +23,8 @@ import Status from './Status';
 interface Props {
   /** The view stays loaded while the user looks at something else, to keep its text. */
   hidden: boolean;
+  /** Goes up when translations were imported */
+  imports: number;
   providers: ProviderRow[];
   onToast: (kind: 'info' | 'ok' | 'warn' | 'err', text: string) => void;
 }
@@ -36,7 +38,7 @@ interface Settings {
   history: boolean;
 }
 
-export default function TranslateView({ hidden, providers, onToast }: Props) {
+export default function TranslateView({ hidden, imports, providers, onToast }: Props) {
   const [settings, setSettings] = useState<Settings>({ providerId: -1, model: '', from: '', to: 'English', history: false });
   const [prompt, setPrompt] = useState(TRANSLATOR_PROMPT);
   const [history, setHistory] = useState<TranslationRow[]>([]);
@@ -61,7 +63,6 @@ export default function TranslateView({ hidden, providers, onToast }: Props) {
     const failed = (e: unknown) => onToast('err', String(e));
     getSetting('translate').then((s) => s && setSettings((d) => ({ ...d, ...JSON.parse(s) }))).catch(failed);
     translatorPrompt().then((p) => p !== null && setPrompt(p)).catch(failed);
-    listTranslations().then(setHistory).catch(failed);
 
     const mine = (e: { conversation_id: number }) => e.conversation_id === TRANSLATION;
     const listeners = [
@@ -71,6 +72,10 @@ export default function TranslateView({ hidden, providers, onToast }: Props) {
     ];
     return () => listeners.forEach((l) => l.then((unlisten) => unlisten()));
   }, [onToast]);
+
+  useEffect(() => {
+    listTranslations().then(setHistory).catch((e) => onToast('err', String(e)));
+  }, [imports, onToast]);
 
   // Two different languages: picking the other one's language swaps them.
   const setFrom = (lang: string) => save({ from: lang, to: lang === to ? from || other(lang) : to });
@@ -109,7 +114,8 @@ export default function TranslateView({ hidden, providers, onToast }: Props) {
 
   const open = (row: TranslationRow) => {
     if (run) return;
-    save({ from: row.source_lang, to: row.target_lang });
+    // Imported ones can lack a language.
+    save({ from: row.source_lang, to: row.target_lang || (to === row.source_lang ? other(to) : to) });
     setInput(row.source);
     setOutput(row.result);
     setStats('');
@@ -176,13 +182,13 @@ export default function TranslateView({ hidden, providers, onToast }: Props) {
           <div className="translate-languages">
             <select title="Translate from" value={from} disabled={!!run} onChange={(e) => setFrom(e.target.value)}>
               <option value="">Detect language</option>
-              {LANGUAGES.map((l) => <option key={l}>{l}</option>)}
+              {languages(from).map((l) => <option key={l}>{l}</option>)}
             </select>
             <button onClick={swap} disabled={!!run || !from} title={from ? 'Swap the languages' : 'Pick a language to translate from first'}>
               Swap
             </button>
             <select title="Translate to" value={to} disabled={!!run} onChange={(e) => setTo(e.target.value)}>
-              {LANGUAGES.map((l) => <option key={l}>{l}</option>)}
+              {languages(to).map((l) => <option key={l}>{l}</option>)}
             </select>
           </div>
           <div className="translate-texts">
@@ -226,7 +232,7 @@ export default function TranslateView({ hidden, providers, onToast }: Props) {
               {history.map((row) => (
                 <div key={row.id} className="history-item" onClick={() => open(row)} title="Click to open">
                   <div className="history-about">
-                    <span>{row.source_lang ? `${row.source_lang} to ${row.target_lang}` : `To ${row.target_lang}`}, {when(row.created_at)}</span>
+                    <span>{[direction(row), when(row.created_at)].filter(Boolean).join(', ')}</span>
                     <button className="small danger" title="Delete" onClick={(e) => { e.stopPropagation(); remove(row.id); }}>✕</button>
                   </div>
                   <div className="history-text" dir="auto">{row.source}</div>
@@ -249,5 +255,13 @@ function withoutThinking(text: string) {
 }
 
 const other = (lang: string) => (lang === 'English' ? 'Spanish' : 'English');
+
+/** The languages to pick from. Imported translations can use others. */
+const languages = (picked: string) => (!picked || LANGUAGES.includes(picked) ? LANGUAGES : [picked, ...LANGUAGES]);
+
+function direction({ source_lang: from, target_lang: to }: TranslationRow) {
+  if (from && to) return `${from} to ${to}`;
+  return to ? `To ${to}` : from && `From ${from}`;
+}
 
 const when = (ms: number) => new Date(ms).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
