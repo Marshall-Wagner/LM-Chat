@@ -59,8 +59,7 @@ fn update_provider(
 ) -> Result<(), String> {
     let store = state.lock().unwrap();
     let enc_val = store.enc(&api_key)?;
-    // Blank key on an update means "keep the existing key" (the form shows a
-    // placeholder instead of the secret, so users often save without re-typing).
+    // The form doesn't show the saved key. Left blank, it stays as it is.
     let existing = store.db.list_providers()?;
     let final_val = if enc_val.is_empty() {
         existing
@@ -79,8 +78,7 @@ fn delete_provider(state: State<AppState>, id: i64) -> Result<(), String> {
     state.lock().unwrap().db.delete_provider(id)
 }
 
-/// Return the decrypted API key for a provider so the frontend can use it
-/// for model listing / connection tests. Empty string when none is set.
+/// The API key of a provider, to test it and list its models. Empty if there is none.
 #[tauri::command]
 fn provider_api_key(state: State<AppState>, id: i64) -> Result<String, String> {
     let store = state.lock().unwrap();
@@ -187,22 +185,7 @@ fn add_conversation(state: State<AppState>, title: String, system_prompt: String
     store.db.add_conversation(&title, &enc_val, &kind)
 }
 
-#[tauri::command]
-fn update_conversation(
-    state: State<AppState>,
-    id: i64,
-    title: String,
-    system_prompt: String,
-    provider_id: Option<i64>,
-    model: Option<String>,
-    temperature: f64,
-) -> Result<(), String> {
-    let store = state.lock().unwrap();
-    let enc_val = store.enc(&system_prompt)?;
-    store.db.update_conversation(id, &title, &enc_val, provider_id, model.as_deref(), temperature)
-}
-
-/// Patch selected conversation fields; only the `Some` values are written.
+/// Changes only the fields that are given.
 #[tauri::command]
 fn patch_conversation(
     state: State<AppState>,
@@ -374,13 +357,6 @@ fn list_messages(state: State<AppState>, conversation_id: i64) -> Result<Vec<Pla
             stage: r.stage,
         })
         .collect())
-}
-
-#[tauri::command]
-fn add_message(state: State<AppState>, conversation_id: i64, role: String, content: String) -> Result<i64, String> {
-    let store = state.lock().unwrap();
-    let enc_val = store.enc(&content)?;
-    store.db.add_message(conversation_id, &role, &enc_val)
 }
 
 // Settings
@@ -1007,9 +983,7 @@ fn detect_context_size(model: String, provider_metadata: Option<usize>) -> usize
     context::detect_context_size(&model, provider_metadata)
 }
 
-/// Manual per-model context-window override. `tokens == 0` clears the override
-/// so automatic detection applies again. Stored in settings as
-/// `ctx_override:<model id>`.
+/// The context size the user typed in for a model. 0 goes back to detecting it.
 #[tauri::command]
 fn set_context_override(state: State<'_, AppState>, model: String, tokens: usize) -> Result<(), String> {
     let store = state.lock().unwrap();
@@ -1059,11 +1033,9 @@ pub fn run() {
             spending,
             list_conversations,
             add_conversation,
-            update_conversation,
             patch_conversation,
             delete_conversation,
             list_messages,
-            add_message,
             get_setting,
             set_setting,
             cherry_look,

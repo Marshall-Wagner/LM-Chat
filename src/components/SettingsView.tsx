@@ -7,10 +7,10 @@ import {
   testConnection,
   getSetting,
   setSetting,
-  vault_status,
-  vault_setup,
-  vault_change,
-  vault_disable,
+  vaultStatus,
+  vaultSetup,
+  vaultChange,
+  vaultDisable,
   providerApiKey,
 } from '../lib/api';
 import { SERVICES } from '../lib/services';
@@ -29,7 +29,7 @@ interface Props {
 }
 
 const KINDS = ['openai-compatible', 'lm-studio', 'ollama'];
-/// Mirrors `MIN_PASSPHRASE_LEN` in vault.rs.
+/** The same as in vault.rs. */
 const MIN_PASSPHRASE_LEN = 8;
 
 export default function SettingsView({ providers, refreshProviders, priceFor, onImported, onToast }: Props) {
@@ -56,7 +56,7 @@ export default function SettingsView({ providers, refreshProviders, priceFor, on
   }, [priceFor]);
 
   useEffect(() => {
-    vault_status().then((s) => setVaultEnabled(s.enabled)).catch(() => {});
+    vaultStatus().then((s) => setVaultEnabled(s.enabled)).catch(() => {});
   }, []);
 
   async function doVault(fn: () => Promise<void>, okMsg: string) {
@@ -69,7 +69,7 @@ export default function SettingsView({ providers, refreshProviders, priceFor, on
       onToast('err', String(e));
     }
     // Refresh even after an error: encryption can be on with only the cleanup failing.
-    await vault_status().then((s) => setVaultEnabled(s.enabled)).catch(() => {});
+    await vaultStatus().then((s) => setVaultEnabled(s.enabled)).catch(() => {});
     setVaultBusy(false);
   }
 
@@ -148,13 +148,7 @@ export default function SettingsView({ providers, refreshProviders, priceFor, on
   };
 
   const testSaved = async (p: ProviderRow) => {
-    let key = '';
-    try {
-      key = await providerApiKey(p.id);
-    } catch {
-      key = '';
-    }
-    await test(p.id, p.base_url, key);
+    await test(p.id, p.base_url, await providerApiKey(p.id).catch(() => ''));
   };
 
   const toggleFallback = async (on: boolean) => {
@@ -182,8 +176,7 @@ export default function SettingsView({ providers, refreshProviders, priceFor, on
   };
 
   const moveFallback = async (idx: number, dir: -1 | 1) => {
-    // Start from the list on screen: the saved order can miss new providers or
-    // still contain deleted ones.
+    // The saved order can miss new providers and still have deleted ones.
     const order = orderedProviders.map((p) => p.id);
     const j = idx + dir;
     if (j < 0 || j >= order.length) return;
@@ -194,7 +187,6 @@ export default function SettingsView({ providers, refreshProviders, priceFor, on
     try {
       await setSetting('fallback_order', next);
     } catch (e) {
-      // Roll the screen back to what the database still holds.
       setFallbackOrder(before);
       onToast('err', String(e));
     }
@@ -342,7 +334,7 @@ export default function SettingsView({ providers, refreshProviders, priceFor, on
               <button
                 className="primary"
                 disabled={vaultBusy || newPass.length < MIN_PASSPHRASE_LEN}
-                onClick={() => doVault(() => vault_setup(newPass), 'Encryption enabled.')}
+                onClick={() => doVault(() => vaultSetup(newPass), 'Encryption enabled.')}
               >
                 {vaultBusy ? 'Working…' : 'Enable encryption'}
               </button>
@@ -365,7 +357,7 @@ export default function SettingsView({ providers, refreshProviders, priceFor, on
                   disabled={vaultBusy}
                   onClick={() => {
                     const p = prompt('Enter your current passphrase to disable encryption:');
-                    if (p !== null) doVault(() => vault_disable(p), 'Encryption disabled. Data is now stored as plaintext.');
+                    if (p !== null) doVault(() => vaultDisable(p), 'Encryption disabled. Data is now stored as plaintext.');
                   }}
                 >
                   Disable encryption
@@ -386,7 +378,7 @@ export default function SettingsView({ providers, refreshProviders, priceFor, on
                   <button
                     className="primary"
                     disabled={vaultBusy || oldPass.length === 0 || newPass.length < MIN_PASSPHRASE_LEN}
-                    onClick={() => doVault(() => vault_change(oldPass, newPass), 'Passphrase changed.')}
+                    onClick={() => doVault(() => vaultChange(oldPass, newPass), 'Passphrase changed.')}
                   >
                     {vaultBusy ? 'Working…' : 'Change passphrase'}
                   </button>

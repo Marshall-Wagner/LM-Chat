@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { vault_unlock } from '../lib/api';
+import { vaultUnlock } from '../lib/api';
 
 interface Props {
   onUnlock: (notice: string | null) => void;
@@ -13,18 +13,17 @@ export default function LockScreen({ onUnlock }: Props) {
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (passphrase.length < 4) {
-      setError('Passphrase must be at least 4 characters');
+      setError('A passphrase has at least 4 characters.');
       return;
     }
     setLoading(true);
     setError(null);
     try {
-      onUnlock(await vault_unlock(passphrase));
-    } catch (err: any) {
-      setError(err?.toString() || 'Failed to unlock');
-    } finally {
-      setLoading(false);
+      onUnlock(await vaultUnlock(passphrase));
+    } catch (e) {
+      setError(String(e));
     }
+    setLoading(false);
   }
 
   return (

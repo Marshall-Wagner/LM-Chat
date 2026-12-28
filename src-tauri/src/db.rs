@@ -241,9 +241,7 @@ impl Db {
                 let plain = match old {
                     Some(c) if looks_encrypted(&stored) => match c.decrypt(&stored) {
                         Ok(plain) => plain,
-                        // Damaged earlier and unreadable already. Leave it alone
-                        // so it can't block the rest — but say so, or the gap
-                        // stays invisible.
+                        // It was damaged before. The rest can still be converted.
                         Err(e) => {
                             eprintln!("vault: {table}.{col} row {id} could not be decrypted and was left as it is: {e}");
                             continue;
@@ -358,17 +356,7 @@ impl Db {
         Ok(self.conn.last_insert_rowid())
     }
 
-    pub fn update_conversation(&self, id: i64, title: &str, system_prompt_enc: &str, provider_id: Option<i64>, model: Option<&str>, temperature: f64) -> Result<(), String> {
-        self.conn
-            .execute(
-                "UPDATE conversations SET title=?1, system_prompt_enc=?2, provider_id=?3, model=?4, temperature=?5 WHERE id=?6",
-                params![title, system_prompt_enc, provider_id, model, temperature, id],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
-    /// Update only the fields given (None = leave unchanged).
+    /// Changes only the fields that are given.
     pub fn patch_conversation(
         &self,
         id: i64,

@@ -25,7 +25,7 @@ import {
   patchConversation,
   setPlanModel,
   setSetting,
-  vault_status,
+  vaultStatus,
 } from './lib/api';
 import { AGENTS, ASSISTANTS, toPersona } from './lib/presets';
 import { useRuns } from './lib/runs';
@@ -99,7 +99,7 @@ export default function App() {
   const refreshPersonas = useCallback(() => load(listPersonas, setPersonas), [load]);
 
   useEffect(() => {
-    load(vault_status, (s) => setLocked(s.enabled && !s.unlocked));
+    load(vaultStatus, (s) => setLocked(s.enabled && !s.unlocked));
     load(listTools, setTools);
   }, [load]);
 

@@ -163,24 +163,7 @@ export const listConversations = () => invoke<ConversationRow[]>('list_conversat
 export const addConversation = (title: string, systemPrompt: string, kind: Mode) =>
   invoke<number>('add_conversation', { title, systemPrompt, kind });
 
-export const updateConversation = (
-  id: number,
-  title: string,
-  systemPrompt: string,
-  providerId?: number | null,
-  model?: string | null,
-  temperature?: number
-) =>
-  invoke<void>('update_conversation', {
-    id,
-    title,
-    systemPrompt,
-    providerId: providerId ?? null,
-    model: model ?? null,
-    temperature: temperature ?? 0.7,
-  });
-
-/** Patch selected conversation fields without touching the rest. */
+/** Changes only the fields that are given. */
 export const patchConversation = (
   id: number,
   patch: {
@@ -237,9 +220,6 @@ export const openLink = (address: string) => invoke<void>('open_link', { address
 
 export const listMessages = (conversationId: number) =>
   invoke<PlainMessage[]>('list_messages', { conversationId });
-
-export const addMessage = (conversationId: number, role: string, content: string) =>
-  invoke<number>('add_message', { conversationId, role, content });
 
 // Import from Cherry Studio
 
@@ -345,7 +325,7 @@ export const setTranslatorPrompt = (prompt: string | null) => invoke<void>('set_
 export const detectContextSize = (model: string, providerMetadata?: number | null) =>
   invoke<number>('detect_context_size', { model, providerMetadata: providerMetadata ?? null });
 
-/** Manual per-model context override; pass 0 to clear it. */
+/** The context size the user typed in for a model. 0 goes back to detecting it. */
 export const setContextOverride = (model: string, tokens: number) =>
   invoke<void>('set_context_override', { model, tokens });
 
@@ -395,23 +375,14 @@ export interface VaultStatus {
   unlocked: boolean;
 }
 
-export async function vault_status(): Promise<VaultStatus> {
-  return invoke('vault_status');
-}
+export const vaultStatus = () => invoke<VaultStatus>('vault_status');
 
-export async function vault_setup(passphrase: string): Promise<void> {
-  await invoke('vault_setup', { passphrase });
-}
+export const vaultSetup = (passphrase: string) => invoke<void>('vault_setup', { passphrase });
 
 /** Resolves to a notice to show the user, or null. */
-export async function vault_unlock(passphrase: string): Promise<string | null> {
-  return invoke('vault_unlock', { passphrase });
-}
+export const vaultUnlock = (passphrase: string) => invoke<string | null>('vault_unlock', { passphrase });
 
-export async function vault_change(oldPassphrase: string, newPassphrase: string): Promise<void> {
-  await invoke('vault_change', { oldPassphrase, newPassphrase });
-}
+export const vaultChange = (oldPassphrase: string, newPassphrase: string) =>
+  invoke<void>('vault_change', { oldPassphrase, newPassphrase });
 
-export async function vault_disable(passphrase: string): Promise<void> {
-  await invoke('vault_disable', { passphrase });
-}
+export const vaultDisable = (passphrase: string) => invoke<void>('vault_disable', { passphrase });

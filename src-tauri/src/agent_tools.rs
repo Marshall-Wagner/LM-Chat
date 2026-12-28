@@ -119,15 +119,11 @@ pub fn run(name: &str, args: &Value, img: &DynamicImage) -> Result<(DynamicImage
                 return Err(outside(img));
             }
             let size = num(args, "size").unwrap_or((ih as f64 / 25.0).max(16.0)).clamp(6.0, 1000.0);
-            // Approximate what draw_text will place: each line takes about
-            // 1.2 * size of height. Text below the bottom edge is clipped, so
-            // say so instead of claiming a full success.
-            let lines = text.lines().count().max(1);
-            let overflowed = (y + 1.2 * size * lines as f64) > ih as f64;
+            // A line is about 1.2 times as high as its letters.
+            let cut_off = y + 1.2 * size * text.lines().count() as f64 > ih as f64;
             let mut out = img.to_rgba8();
             draw_text(&mut out, &load_font()?, text, (x as f32, y as f32), size as f32, color(args, "red")?);
-            let note =
-                if overflowed { " — some lines fell outside the image and were clipped" } else { "" };
+            let note = if cut_off { ", but the image is too short for all of it" } else { "" };
             (out.into(), format!("Added the text \"{text}\"{note}"))
         }
         "rotate_image" => match (num(args, "degrees")? as i64).rem_euclid(360) {

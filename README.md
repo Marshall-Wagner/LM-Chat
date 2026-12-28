@@ -6,7 +6,13 @@ The backend is written in Rust with [Tauri 2](https://tauri.app), the interface 
 
 ![A chat with a formatted reply that has a table, a code block and a link](docs/screenshots/chat.png)
 
-> **Status:** early version (0.1.0), developed and tested on Windows 11. The encryption and the safety checks for agents have tests, but no outside expert has reviewed them. The screenshots show the real app with made-up content, replies included.
+## Why I made it
+
+Cherry Studio doesn't encrypt chats on disk, and I wanted a similar app that does. It should also connect to LM Studio servers without trouble, have extra safeguards, and cope with small context sizes such as 32k, which is what self-hosted models often run with. Context detection and compaction are where I ran into strange problems before.
+
+So LM Chat can encrypt your messages with a passphrase, agents ask before each step unless you allow the safe ones, and the app checks how much context the loaded model really has.
+
+This is an early version (0.1.0), made for and tested on Windows 11. No outside expert has reviewed the encryption or the safety checks yet. The screenshots show the real app with made-up chats.
 
 [What it does](#what-it-does) | [How it is built](#how-it-is-built) | [Getting started](#getting-started) | [Details](#details) | [Known limits](#known-limits)
 
@@ -36,36 +42,38 @@ A separate screen translates between two languages and keeps a history.
 
 ![The translation screen with the history open on the right](docs/screenshots/translate.png)
 
-### And also
+### Other things it can do
 
 - Your own assistants, agents and slash commands, each with its own instructions
 - Estimated costs per reply, chat and month, from a public price list ([models.dev](https://models.dev)) or prices you type in
 - Optional passphrase encryption for chats, translations, instructions and API keys
-- Two kinds of fallback, both optional: another provider if one fails, and another model if an agent gets stuck
+- If you want, another provider takes over when one fails, and another model when an agent gets stuck
 - Import of chats and translations from [Cherry Studio 2](#import-from-cherry-studio)
 - Speed of each reply, adjustable temperature, image attachments, quoting, and a Stop button that keeps what is there so far
 
 ## How it is built
 
-The interface never talks to a server or the database itself. It calls the Rust side, which also runs the agents and passes replies on as they arrive.
+The interface ([src/components](src/components), [src/lib](src/lib)) never talks to a server or the database itself. It calls the commands in [lib.rs](src-tauri/src/lib.rs), and the Rust side does the rest: [providers.rs](src-tauri/src/providers.rs) streams replies from the servers, [agent.rs](src-tauri/src/agent.rs) runs the agents, and [db.rs](src-tauri/src/db.rs) stores everything in SQLite.
 
-| Part | Where |
-| --- | --- |
-| Interface | [src/components](src/components), [src/lib](src/lib) |
-| Commands the interface can call | [lib.rs](src-tauri/src/lib.rs) |
-| Servers and streaming | [providers.rs](src-tauri/src/providers.rs), [responses.rs](src-tauri/src/responses.rs) |
-| Agent loop and its tools | [agent.rs](src-tauri/src/agent.rs), [folder_tools.rs](src-tauri/src/folder_tools.rs), [agent_tools.rs](src-tauri/src/agent_tools.rs) |
-| Storage (SQLite) and encryption | [db.rs](src-tauri/src/db.rs), [vault.rs](src-tauri/src/vault.rs), [crypto.rs](src-tauri/src/crypto.rs) |
+### Context
 
-Some parts that may be worth a look:
+LM Studio only knows how much context a model gets once it has loaded it, and that is usually less than the model could handle. LM Chat asks again after every reply. When a chat gets too long, the oldest messages are left out, and some room is kept free for the reply. It doesn't write summaries. The code for this is short and in [context.rs](src-tauri/src/context.rs).
 
-- **Checking a command before it runs** ([inspect.rs](src-tauri/src/inspect.rs), [inspect.ps1](src-tauri/src/inspect.ps1)). PowerShell's own parser takes the command apart without running it. Only commands that are known to just look count as safe, and anything unclear is left to the user. Mistakes such as `$PATH` instead of `$env:PATH`, or a program that doesn't exist, go back to the model with a suggestion.
-- **Staying inside the folder** ([folder_tools.rs](src-tauri/src/folder_tools.rs)). Paths come from the model, so they are resolved first, links included, and refused if they lead outside. Device names like `NUL` and hidden streams are refused too.
-- **Ending what a command started** ([terminal.rs](src-tauri/src/terminal.rs)). Every command runs in a Windows job object. When it is stopped or takes too long, the programs it started end with it.
-- **Noticing that an agent is stuck** ([repeats.rs](src-tauri/src/repeats.rs)). The same step with the same result gets a warning the second time and stops the agent the third time. Real progress in between resets the count.
-- **Encryption** ([crypto.rs](src-tauri/src/crypto.rs)). Argon2id turns the passphrase into key material, and HKDF derives two separate values from it: one to check the passphrase, which is stored, and the AES-256-GCM key, which is not.
-- **Formatting without HTML** ([markdown.ts](src/lib/markdown.ts)). Replies are untrusted text. A small parser turns them into React elements, so no HTML from a model reaches the page. Links show their full address and only open when clicked.
-- **Surviving a crash of the web view** ([recovery.rs](src-tauri/src/recovery.rs)). If the process that draws the window crashes, the app reloads it or opens a new window, and an unlocked vault stays unlocked.
+### Encryption
+
+Argon2id turns the passphrase into a key for AES-256-GCM. The database also needs something to check the passphrase against, and that must not give the key away, so HKDF makes two unrelated values out of the Argon2id result. Only the one for checking is saved. See [crypto.rs](src-tauri/src/crypto.rs) and [vault.rs](src-tauri/src/vault.rs).
+
+### Agents
+
+A lot of the Rust code is there to keep agents in check. Before a command runs, [inspect.rs](src-tauri/src/inspect.rs) has PowerShell's own parser take it apart. If it isn't clearly harmless, you are asked. Mistakes like `$PATH` where `$env:PATH` was meant go straight back to the model.
+
+File paths come from the model too, so [folder_tools.rs](src-tauri/src/folder_tools.rs) follows them to where they really lead, links included, and refuses anything outside the folder. Commands run in a Windows job object ([terminal.rs](src-tauri/src/terminal.rs)). Stopping one also stops whatever it started.
+
+Small models like to repeat themselves. If the same step gives the same result three times, [repeats.rs](src-tauri/src/repeats.rs) stops the agent.
+
+### The window
+
+Replies can contain anything, so [markdown.ts](src/lib/markdown.ts) turns them into React elements and never into HTML. And because overlay programs can crash the web view, [recovery.rs](src-tauri/src/recovery.rs) brings the window back when that happens.
 
 ## Getting started
 
@@ -85,7 +93,7 @@ npm run tauri dev
 
 Then add a server under Settings. Common ones can be picked from a list. Online ones need an API key.
 
-To run the tests (93 for the Rust side):
+To run the tests of the Rust side:
 
 ```bash
 cd src-tauri
@@ -108,7 +116,7 @@ By default you approve every step. With "Auto-approve safe steps", these run wit
 - Creating new files, except hidden ones and kinds that Windows can start directly
 - Commands made up only of ones known to just look, such as `Get-ChildItem`, `Get-Content`, `Select-String` and `git status` in an ordinary repository, and creating folders
 
-Everything else asks: changing or deleting existing files, running programs or scripts, anything outside the folder, and any command that can't be fully understood in advance. LM Chat decides this itself with PowerShell's parser. The model has no say in it.
+Everything else asks: changing or deleting existing files, running programs or scripts, anything outside the folder, and any command that can't be fully understood in advance. The model can't influence this.
 
 Commands run in the newest PowerShell 7 (or later) on the computer, or in Windows PowerShell 5.1 if there is none.
 
@@ -154,7 +162,8 @@ LM Chat has no account and no usage tracking. It connects to the servers you add
 - Windows only
 - File changes made by an agent can't be undone in the app, so use it in a folder with version control
 - A command you allow can reach files outside the folder. Read it before you allow it
-- Older messages are left out when a chat outgrows the model's context window
+- Long chats lose their oldest messages. There is no summary of them
+- If a server doesn't say how much context a model has and LM Chat doesn't know the model either, it assumes 8k. Click the number at the top to change it
 - Overlay programs such as RivaTuner Statistics Server can crash the web view. LM Chat recovers, and gives up after several crashes in a minute
 - The installer is not signed, so Windows may warn about it
 

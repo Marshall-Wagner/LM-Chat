@@ -306,8 +306,7 @@ impl Action {
                 if let Some(parent) = path.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
-                // Write to a temporary file and rename it over the target, so a
-                // crash mid-write cannot leave a half-saved file behind.
+                // Renaming a finished copy can't leave half a file behind.
                 let tmp = path.with_file_name(format!(
                     "{}.{}-{}.tmp",
                     path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into()),
@@ -425,7 +424,6 @@ fn page(text: &str, first: usize, max: usize) -> Result<String, String> {
     }
     let (mut out, mut last) = (String::new(), first - 1);
     for line in &lines[first - 1..] {
-        // Both budgets count characters, never bytes.
         let room = max.saturating_sub(out.chars().count());
         if line.chars().count() > room {
             break;
@@ -443,10 +441,9 @@ fn page(text: &str, first: usize, max: usize) -> Result<String, String> {
 
 fn search(folder: &Folder, start: &Path, wanted: &str, max: usize) -> String {
     let wanted = wanted.to_lowercase();
-    let (mut found, mut size, mut checked) = (Vec::new(), 0, 0);
-    let mut skipped = 0;
+    let (mut found, mut size, mut checked, mut skipped) = (Vec::new(), 0, 0, 0);
     let mut folders = vec![start.to_path_buf()];
-    while let Some(path) = folders.pop() {
+    'folders: while let Some(path) = folders.pop() {
         for entry in fs::read_dir(&path).into_iter().flatten().flatten() {
             // Links count as neither, so they are never followed.
             let Ok(kind) = entry.file_type() else { continue };
@@ -457,7 +454,6 @@ fn search(folder: &Folder, start: &Path, wanted: &str, max: usize) -> String {
                 continue;
             }
             if entry.metadata().is_ok_and(|info| info.len() > MAX_FILE / 10) {
-                // Too big to read; say so at the end rather than hide the gap.
                 skipped += 1;
                 continue;
             }
@@ -469,22 +465,16 @@ fn search(folder: &Folder, start: &Path, wanted: &str, max: usize) -> String {
                 found.push(hit);
                 if size > max || checked > 20_000 {
                     found.push("[Stopped here. Search for something more specific.]".into());
-                    if skipped > 0 {
-                        found.push(format!("({skipped} file(s) over 1 MB were skipped.)"));
-                    }
-                    return found.join("\n");
+                    break 'folders;
                 }
             }
         }
     }
     if found.is_empty() {
-        if skipped > 0 {
-            return format!("Nothing found. ({skipped} file(s) over 1 MB were skipped.)");
-        }
-        return "Nothing found.".into();
+        found.push("Nothing found.".into());
     }
     if skipped > 0 {
-        found.push(format!("({skipped} file(s) over 1 MB were skipped.)"));
+        found.push(format!("[Files over 1 MB were skipped: {skipped}]"));
     }
     found.join("\n")
 }
