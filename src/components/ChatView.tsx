@@ -41,6 +41,7 @@ import Status from './Status';
 import {
   DEFAULT_CONTEXT,
   DEFAULT_TEMPERATURE,
+  estimateTokens,
   isDefaultTemperature,
 } from '../lib/defaults';
 
@@ -74,7 +75,8 @@ interface Props {
   onToast: (kind: 'info' | 'ok' | 'warn' | 'err', text: string) => void;
 }
 
-const RESERVE_FOR_REPLY = 1024;
+/** Tokens kept free for the reply: an eighth of the window. */
+const roomForReply = (size: number) => Math.min(8192, Math.max(1024, Math.floor(size / 8)));
 
 const STAGES: { id: Stage; label: string; hint: string }[] = [
   { id: 'plan', label: 'Plan', hint: 'Only looks at your files and writes a plan. Nothing is changed.' },
@@ -116,8 +118,9 @@ export default function ChatView({
   // Until the user picks a model for planning, both use the same one.
   const plan = planProvider ? { provider: planProvider, model: conversation.plan_model ?? '' } : act;
   const twoProviders = usesFolder && plan.provider !== act.provider;
-  const actModels = useModels(act.provider, onToast);
-  const planModels = useModels(twoProviders ? plan.provider : undefined, onToast);
+  // LM Studio loads a model for the first message. Only then is the size of its window known.
+  const actModels = useModels(act.provider, onToast, sending && act.provider?.kind === 'lm-studio');
+  const planModels = useModels(twoProviders ? plan.provider : undefined, onToast, sending && plan.provider?.kind === 'lm-studio');
   const choice = (s: Stage) => {
     const { provider, model: wanted } = s === 'plan' ? plan : act;
     const offered = s === 'plan' && twoProviders ? planModels : actModels;
@@ -223,7 +226,6 @@ export default function ChatView({
     };
   }, [providerId, model]);
 
-  // Load history and models
   useEffect(() => onLoad(conversation.id), [conversation.id, onLoad]);
 
   // A manual context size wins over detection
@@ -258,7 +260,7 @@ export default function ChatView({
     try {
       await setContextOverride(model, n);
       setCtxRev((r) => r + 1);
-      onToast('ok', n > 0 ? `Context override set to ${n.toLocaleString()} tokens for ${model}.` : 'Context override cleared.');
+      onToast('ok', n > 0 ? `${model} now has ${n.toLocaleString()} tokens of context.` : 'The context size is detected again.');
     } catch (e) {
       onToast('err', String(e));
     }
@@ -277,11 +279,8 @@ export default function ChatView({
     el.style.height = `${el.scrollHeight + 2}px`;
   }, [input]);
 
-  const historyTexts = useMemo(() => messages.map((m) => countable(m.content)), [messages]);
-  const usedTokens = useMemo(
-    () => Math.ceil(historyTexts.join('').length / 4) + (systemPrompt ? Math.ceil(systemPrompt.length / 4) : 0),
-    [historyTexts, systemPrompt]
-  );
+  const historyTokens = useMemo(() => messages.reduce((sum, m) => sum + estimateTokens(countable(m.content)), 0), [messages]);
+  const usedTokens = historyTokens + estimateTokens(systemPrompt);
   const spent = saved.reduce((sum, m) => sum + (m.cost ?? 0), 0);
   const pct = ctxSize > 0 ? Math.min(100, Math.round((usedTokens / ctxSize) * 100)) : 0;
   const meterClass = pct >= 95 ? 'over' : pct >= 80 ? 'warn' : '';
@@ -315,23 +314,21 @@ export default function ChatView({
     onStart(conversation.id, shown, messages.length, async () => {
       try {
         if (to !== stage) await changeStage(to);
-      } catch {
-        /* the stage is cosmetic; the message must not be lost */
+      } catch (e) {
+        onToast('err', String(e));
       }
       const { size } = await contextOf(model, info).catch(() => ({ size: DEFAULT_CONTEXT }));
       // An agent also needs room for what it reads.
-      const budget = Math.max(512, mode === 'agent' ? Math.floor(size / 2) : size - RESERVE_FOR_REPLY);
+      const room = (mode === 'agent' ? Math.floor(size / 2) : size) - estimateTokens(systemPrompt);
       let history: [string, string][] = messages.map((m) => [m.role, m.content]);
-      try {
-        const keep = await trimMessages(history.map((h) => countable(h[1])), budget, RESERVE_FOR_REPLY);
-        if (keep.length < history.length) {
-          onToast('info', `Context trimmed: kept ${keep.length}/${history.length} older messages.`);
-          history = keep.map((i) => history[i]);
-        }
-      } catch {
-        /* trimming is best-effort */
+      const keep = await trimMessages([...history.map((h) => h[1]), withImages(text)].map(countable), Math.max(0, room), roomForReply(size));
+      if (keep.length <= history.length) {
+        const total = history.length;
+        history = history.slice(keep[0]);
+        // Many models want the first message to be from the user.
+        while (history[0]?.[0] === 'assistant') history.shift();
+        onToast('info', `The chat is longer than ${model} can read. The oldest messages were left out (${total - history.length} of ${total}).`);
       }
-
       history.push(['user', withImages(text)]);
 
       const request = {

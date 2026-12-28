@@ -75,7 +75,7 @@ pub async fn fetch_models(base_url: &str, api_key: &str) -> Result<Vec<ModelInfo
     for m in data.as_array().into_iter().flatten() {
         if let Some(id) = m["id"].as_str() {
             // Some servers include the context size.
-            let context = ["max_context_length", "context_length", "n_ctx"].iter().find_map(|field| m[field].as_u64());
+            let context = ["max_context_length", "context_length", "context_window", "n_ctx"].iter().find_map(|field| m[field].as_u64());
             models.push(ModelInfo {
                 id: id.to_string(),
                 context_length: context.filter(|c| *c > 0).map(|c| c as usize),
@@ -115,13 +115,15 @@ fn vision(model: &Value) -> Option<bool> {
     Some(inputs.iter().any(|i| i == "image"))
 }
 
-/// Context size from LM Studio's /api/v0/models. A loaded model can be running with
-/// a smaller window than its maximum.
+/// Context size from LM Studio's /api/v0/models. A loaded model usually runs with a smaller
+/// window than its maximum. How small is only known once it is loaded.
 fn lm_studio_context(model: &Value) -> Option<usize> {
-    ["loaded_context_length", "max_context_length"]
-        .iter()
-        .find_map(|field| model.get(field)?.as_u64().filter(|n| *n > 0))
-        .map(|n| n as usize)
+    let size = |field: &str| model[field].as_u64().filter(|n| *n > 0).map(|n| n as usize);
+    let most = size("max_context_length");
+    match model["state"].as_str() {
+        Some("not-loaded") => most.map(|n| n.min(32_768)),
+        _ => size("loaded_context_length").or(most),
+    }
 }
 
 /// Returns the number of models.
@@ -450,6 +452,8 @@ mod tests {
     fn lm_studio_context_prefers_loaded_size() {
         assert_eq!(lm_studio_context(&json!({ "max_context_length": 32768 })), Some(32768));
         assert_eq!(lm_studio_context(&json!({ "max_context_length": 32768, "loaded_context_length": 4096 })), Some(4096));
+        assert_eq!(lm_studio_context(&json!({ "state": "not-loaded", "max_context_length": 262144 })), Some(32768));
+        assert_eq!(lm_studio_context(&json!({ "state": "not-loaded", "max_context_length": 8192 })), Some(8192));
         assert_eq!(lm_studio_context(&json!({ "id": "x" })), None);
     }
 

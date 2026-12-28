@@ -1,48 +1,34 @@
 // Context window sizes and history trimming.
 
-/// Rough estimate: 4 characters per token.
+/// Rough number of tokens, rather too many than too few: a chat that turns out longer than
+/// expected doesn't fit. Code has about three characters per token, Chinese about one.
 pub fn estimate_tokens(text: &str) -> usize {
-    (text.chars().count() / 4).max(1)
+    let ascii = text.bytes().filter(u8::is_ascii).count();
+    let other = text.chars().count() - ascii;
+    (ascii.div_ceil(3) + other).max(1)
 }
 
-/// Known context sizes by model name. The first matching pattern wins, so more
-/// specific names have to come first.
+/// For online services that don't report a size, if there is no price list to look it up in.
+/// Models at home get the size their server gives them, whatever they are called.
 fn known_context_size(model: &str) -> Option<usize> {
-    let m = model.to_lowercase();
-    let table: &[(&[&str], usize)] = &[
-        (&["gpt-4o-mini", "gpt-4o"], 128_000),
-        (&["gpt-4-turbo"], 128_000),
-        (&["gpt-4"], 8_192),
-        (&["gpt-3.5-turbo"], 16_385),
-        (&["o1-mini"], 128_000),
-        (&["o1-preview", "o1"], 128_000),
-        (&["claude-3.5-sonnet", "claude-3-5-sonnet"], 200_000),
-        (&["claude-3-opus", "claude-3-haiku", "claude-3"], 200_000),
-        (&["deepseek-chat", "deepseek-v3"], 64_000),
-        (&["deepseek-r1", "r1-distill"], 64_000),
-        (&["qwen3", "qwen2.5"], 32_768),
-        (&["qwen2"], 32_768),
-        (&["llama-3.3", "llama-3.1", "llama3.1"], 128_000),
-        (&["llama-3.2"], 16_384),
-        (&["llama-3", "llama3"], 8_192),
-        (&["mistral", "mixtral"], 32_768),
-        (&["gemma"], 8_192),
-        (&["phi-4", "phi4"], 16_384),
-        (&["phi-3"], 4_096),
+    const SIZES: [(&str, usize); 10] = [
+        ("gpt-4o", 128_000),
+        ("gpt-4.1", 1_000_000),
+        ("gpt-5", 400_000),
+        ("gpt-6", 1_000_000),
+        ("claude-", 200_000),
+        ("gemini-", 1_000_000),
+        ("deepseek-v4", 1_000_000),
+        ("glm-5", 200_000),
+        ("grok-4", 500_000),
+        ("kimi-k", 256_000),
     ];
-    for (patterns, size) in table {
-        if patterns.iter().any(|p| m.contains(p)) {
-            return Some(*size);
-        }
-    }
-    None
+    let name = model.rsplit('/').next()?.to_lowercase();
+    SIZES.iter().find(|(start, _)| name.starts_with(start)).map(|(_, size)| *size)
 }
 
 pub fn detect_context_size(model: &str, provider_metadata: Option<usize>) -> usize {
-    if let Some(n) = provider_metadata {
-        return n;
-    }
-    known_context_size(model).unwrap_or(8_192)
+    provider_metadata.or_else(|| known_context_size(model)).unwrap_or(8_192)
 }
 
 /// Indices of the most recent messages that fit in the budget. The last message
@@ -69,3 +55,29 @@ pub fn trim_to_budget(messages: &[String], budget_tokens: usize, reserve_for_rep
     kept
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oldest_messages_are_left_out_first() {
+        let messages: Vec<String> = (0..10).map(|_| "a".repeat(300)).collect(); // 100 tokens each
+        assert_eq!(trim_to_budget(&messages, 1100, 100), (0..10).collect::<Vec<_>>());
+        assert_eq!(trim_to_budget(&messages, 450, 100), [7, 8, 9]);
+        // The question itself always goes out.
+        assert_eq!(trim_to_budget(&messages, 50, 100), [9]);
+    }
+
+    #[test]
+    fn tokens_are_not_underestimated() {
+        assert_eq!((estimate_tokens(""), estimate_tokens("let x = 1;")), (1, 4));
+        assert_eq!(estimate_tokens("\u{4f60}\u{597d}"), 2);
+    }
+
+    #[test]
+    fn what_the_server_says_comes_first() {
+        assert_eq!(detect_context_size("gpt-5.4", Some(32_768)), 32_768);
+        assert_eq!(detect_context_size("anthropic/claude-sonnet-5", None), 200_000);
+        assert_eq!(detect_context_size("some-local-model", None), 8_192);
+    }
+}
