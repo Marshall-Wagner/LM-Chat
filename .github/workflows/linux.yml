@@ -1,0 +1,75 @@
+# Tests LM Chat on Linux, builds the packages, and starts each of them on the systems it is for.
+name: Linux
+
+on:
+  push:
+    branches: [main, linux]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # The oldest system that has to work, because a program needs at least the glibc it was built with.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+      - name: Install the libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libxdo-dev patchelf xdg-utils fontconfig fonts-dejavu-core
+      - run: npm ci
+      - run: npm run build
+      - name: Run the tests
+        working-directory: src-tauri
+        run: cargo test --locked
+      - name: Build the packages
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1 # there is no FUSE here
+        run: npm run tauri build -- -- --locked
+      - name: Collect the packages
+        run: |
+          mkdir packages
+          cp src-tauri/target/release/bundle/{deb/*.deb,rpm/*.rpm,appimage/*.AppImage} packages/
+          ls -l packages
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: packages
+          if-no-files-found: error
+
+  start:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: deb-24.04, image: "ubuntu:24.04", package: deb }
+          - { name: deb-26.04, image: "ubuntu:26.04", package: deb }
+          - { name: deb-26.10, image: "ubuntu:26.10", package: deb }
+          - { name: appimage-24.04, image: "ubuntu:24.04", package: AppImage }
+          - { name: appimage-26.10, image: "ubuntu:26.10", package: AppImage }
+          - { name: rpm-fedora, image: "fedora:latest", package: rpm }
+    name: Start ${{ matrix.name }}
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+          path: packages
+      - run: bash .github/start.sh "${{ matrix.package }}"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: window-${{ matrix.name }}
+          path: result

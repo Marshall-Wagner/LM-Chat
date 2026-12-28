@@ -51,7 +51,12 @@ pub struct Translation {
 /// Where Cherry Studio keeps its database on this computer. None if there is none.
 pub fn find() -> Option<PathBuf> {
     let var = |name| std::env::var_os(name).map(PathBuf::from);
-    find_in(&var("USERPROFILE")?, &var("APPDATA")?)
+    if cfg!(windows) {
+        find_in(&var("USERPROFILE")?, &var("APPDATA")?)
+    } else {
+        let home = var("HOME")?;
+        find_in(&home, &var("XDG_CONFIG_HOME").filter(|dir| dir.is_absolute()).unwrap_or_else(|| home.join(".config")))
+    }
 }
 
 fn find_in(home: &Path, app_data: &Path) -> Option<PathBuf> {
@@ -81,7 +86,7 @@ impl Cherry {
         let mut wal = path.as_os_str().to_owned();
         wal.push("-wal");
         let mode = if Path::new(&wal).exists() { "mode=ro" } else { "mode=ro&immutable=1" };
-        let name = path.to_string_lossy().replace('\\', "/").replace('%', "%25").replace('?', "%3f").replace('#', "%23");
+        let name = path.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/").replace('%', "%25").replace('?', "%3f").replace('#', "%23");
         let slash = if name.starts_with('/') { "" } else { "/" };
         let open = || -> rusqlite::Result<Connection> {
             let conn = Connection::open_with_flags(
@@ -261,9 +266,11 @@ impl Cherry {
     }
 }
 
-/// Whether this is a full path on a drive. Others could make Windows sign in to another computer.
+/// Whether this is a full path, and on Windows one on a drive. Others could make Windows sign
+/// in to another computer.
 fn is_local(path: &Path) -> bool {
-    matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_))) && path.is_absolute()
+    let on_drive = matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)));
+    path.is_absolute() && (on_drive || cfg!(not(windows)))
 }
 
 /// The two programs name one language differently.
@@ -529,7 +536,13 @@ mod tests {
     }
 
     #[test]
-    fn only_reads_pictures_on_a_drive() {
+    fn only_reads_pictures_on_this_computer() {
+        if cfg!(not(windows)) {
+            for (path, ok) in [("/home/a/a.png", true), ("a.png", false), ("C:\\a.png", false), ("\\\\server\\share\\a.png", false)] {
+                assert_eq!(is_local(Path::new(path)), ok, "{path}");
+            }
+            return;
+        }
         for (path, ok) in [("C:\\a.png", true), ("\\\\server\\share\\a.png", false), ("\\\\?\\UNC\\server\\a.png", false), ("a.png", false), ("C:a.png", false), ("\\a.png", false)] {
             assert_eq!(is_local(Path::new(path)), ok, "{path}");
         }

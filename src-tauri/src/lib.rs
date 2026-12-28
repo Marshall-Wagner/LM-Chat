@@ -277,9 +277,12 @@ async fn open_link(address: String) -> Result<(), String> {
 
 /// Open a folder for an agent to work in.
 fn open_folder(app: &tauri::AppHandle, path: &str) -> Result<Folder, String> {
-    // Windows itself, installed programs, and our own data, which includes the API keys.
-    let mut private: Vec<PathBuf> =
-        ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"].iter().filter_map(std::env::var_os).map(PathBuf::from).collect();
+    // The system itself, installed programs, and our own data, which includes the API keys.
+    let mut private: Vec<PathBuf> = if cfg!(windows) {
+        ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"].iter().filter_map(std::env::var_os).map(PathBuf::from).collect()
+    } else {
+        ["/bin", "/boot", "/dev", "/etc", "/lib", "/opt", "/proc", "/root", "/sbin", "/snap", "/sys", "/usr", "/var/lib", "/var/log"].map(PathBuf::from).into()
+    };
     private.push(app.path().app_data_dir().map_err(|e| e.to_string())?);
     private.push(app.path().app_local_data_dir().map_err(|e| e.to_string())?);
     Folder::open(path, &private)
@@ -1006,6 +1009,9 @@ pub fn run() {
         .setup(|app| {
             let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
             std::fs::create_dir_all(&app_dir).map_err(|e| e.to_string())?;
+            // On Linux, other users of the computer could look into new folders.
+            #[cfg(unix)]
+            std::fs::set_permissions(&app_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
 
             let db_path = app_dir.join("lmchat.db");
             let database = db::Db::open(&db_path)?;

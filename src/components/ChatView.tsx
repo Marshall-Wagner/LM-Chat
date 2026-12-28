@@ -443,8 +443,9 @@ export default function ChatView({
 
   const copyImage = async (url: string) => {
     try {
-      const blob = await (await fetch(url)).blob();
-      await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })]);
+      // Linux only allows this right after the click, so there is no waiting for the picture.
+      const type = url.slice('data:'.length, url.indexOf(';'));
+      await navigator.clipboard.write([new ClipboardItem({ [type]: fetch(url).then((r) => r.blob()) })]);
       onToast('ok', 'Image copied.');
     } catch (e) {
       onToast('err', `Could not copy the image: ${String(e)}`);

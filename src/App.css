@@ -1,5 +1,5 @@
 :root {
-  color-scheme: dark; /* also for scroll bars and lists that Windows draws */
+  color-scheme: dark; /* also for scroll bars and lists that the system draws */
   scrollbar-color: #565e75 transparent;
   --bg: #0f1117;
   --panel: #181b24;

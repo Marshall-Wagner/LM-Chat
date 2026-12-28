@@ -1,0 +1,19 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": ["deb", "appimage", "rpm"],
+    "category": "Utility",
+    "license": "MIT",
+    "shortDescription": "Chat with language models and let agents work on your files",
+    "linux": {
+      "deb": {
+        "depends": ["bash", "xdg-utils"],
+        "recommends": ["xdg-desktop-portal", "fontconfig"]
+      },
+      "rpm": {
+        "depends": ["bash", "xdg-utils"],
+        "recommends": ["xdg-desktop-portal", "fontconfig"]
+      }
+    }
+  }
+}

@@ -3,10 +3,11 @@
 
 use crate::agent_tools::{num, Param, Tool};
 use crate::spelling::{closest, did_you_mean};
+use crate::terminal::SYSTEM;
 use serde_json::Value;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, MAIN_SEPARATOR};
 use std::time::Duration;
 
 const PATH: Param = ("path", "string", "Path inside the folder, for example src/main.py", true);
@@ -23,14 +24,17 @@ pub const TOOLS: [Tool; 6] = [
     Tool { name: "edit_file", label: "Edit files", description: "Replace one passage in a text file.",
         params: &[PATH, ("old_text", "string", "The exact text to replace. It must occur only once, so include enough of it", true),
             ("new_text", "string", "The text to put in its place", true)] },
-    Tool { name: "run_command", label: "Run commands", description: "Run a PowerShell command and get its output.",
+    Tool { name: "run_command", label: "Run commands", description: if cfg!(windows) { "Run a PowerShell command and get its output." } else { "Run a Bash command and get its output." },
         params: &[("command", "string", "The command", true), ("seconds", "integer", "Time limit, 120 if left out, at most 600", false)] },
 ];
 
 const MAX_FILE: u64 = 10 << 20;
-/// Kinds of files that Windows or PowerShell can start directly.
-const STARTED_BY_WINDOWS: [&str; 17] =
-    ["exe", "dll", "com", "scr", "msi", "bat", "cmd", "ps1", "psm1", "psd1", "ps1xml", "vbs", "wsf", "hta", "lnk", "url", "reg"];
+/// Kinds of files that the system or its shell can start directly.
+const STARTED_DIRECTLY: &[&str] = if cfg!(windows) {
+    &["exe", "dll", "com", "scr", "msi", "bat", "cmd", "ps1", "psm1", "psd1", "ps1xml", "vbs", "wsf", "hta", "lnk", "url", "reg"]
+} else {
+    &["appimage", "bash", "desktop", "run", "service", "sh", "so", "timer"]
+};
 /// Folders that searching skips.
 const SKIP: [&str; 6] = [".git", "node_modules", "target", "dist", ".venv", "__pycache__"];
 
@@ -86,11 +90,12 @@ impl Folder {
     pub fn find(&self, given: &str) -> Result<PathBuf, String> {
         let outside = || format!("{given} is outside the folder.");
         let shown = self.shown();
-        let given_path = given.trim().replace('/', "\\");
+        let given_path = if cfg!(windows) { given.trim().replace('/', "\\") } else { given.trim().into() };
+        let same = |start: &str| start == shown || (cfg!(windows) && start.eq_ignore_ascii_case(&shown));
         let relative = match given_path.get(..shown.len()) {
-            Some(start) if start.eq_ignore_ascii_case(&shown) => match &given_path[shown.len()..] {
+            Some(start) if same(start) => match &given_path[shown.len()..] {
                 "" => "",
-                rest => rest.strip_prefix('\\').ok_or_else(outside)?,
+                rest => rest.strip_prefix(MAIN_SEPARATOR).ok_or_else(outside)?,
             },
             _ => &given_path,
         };
@@ -121,7 +126,7 @@ impl Folder {
     }
 
     fn name(&self, path: &Path) -> String {
-        path.strip_prefix(&self.0).unwrap_or(path).to_string_lossy().replace('\\', "/")
+        path.strip_prefix(&self.0).unwrap_or(path).to_string_lossy().replace(MAIN_SEPARATOR, "/")
     }
 
     /// Files that `given` may be a misspelling of.
@@ -153,8 +158,12 @@ impl Folder {
     }
 }
 
-/// Not a device (`NUL`), a hidden stream (`file:stream`) or a name Windows would change.
+/// Not a device (`NUL`), a hidden stream (`file:stream`) or a name Windows would change. On
+/// Linux nearly every name is possible, but these are more likely to be mistakes.
 fn ordinary(name: &str) -> bool {
+    if cfg!(not(windows)) {
+        return name != "~" && !name.contains('\\') && !name.chars().any(char::is_control);
+    }
     let stem = name.split('.').next().unwrap_or_default().trim_end().to_uppercase();
     let numbered = |s: &str| s.len() == 4 && s.is_char_boundary(3) && ["COM", "LPT"].contains(&&s[..3]);
     !(name.contains([':', '*', '?', '"', '<', '>', '|'])
@@ -277,8 +286,8 @@ impl Action {
             Action::Change { path, before: None, .. } => {
                 let name = folder.name(path).to_lowercase();
                 let hidden = name.split('/').any(|part| part.starts_with('.'));
-                let runs = name.rsplit_once('.').is_some_and(|(_, end)| STARTED_BY_WINDOWS.contains(&end));
-                (hidden || runs).then(|| "Windows or other programs may run or read files like this one on their own.".into())
+                let runs = name.rsplit_once('.').is_some_and(|(_, end)| STARTED_DIRECTLY.contains(&end));
+                (hidden || runs).then(|| format!("{SYSTEM} or other programs may run or read files like this one on their own."))
             }
         }
     }
@@ -313,7 +322,12 @@ impl Action {
                     std::process::id(),
                     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0)
                 ));
-                match fs::write(&tmp, &after).and_then(|_| fs::rename(&tmp, &path)) {
+                // On Linux the copy also needs to stay a program, or stay private.
+                let keep_rights = || match fs::metadata(&path) {
+                    Ok(info) if cfg!(unix) => fs::set_permissions(&tmp, info.permissions()),
+                    _ => Ok(()),
+                };
+                match fs::write(&tmp, &after).and_then(|_| keep_rights()).and_then(|_| fs::rename(&tmp, &path)) {
                     Ok(()) => {}
                     Err(e) => {
                         let _ = fs::remove_file(&tmp);
@@ -400,6 +414,7 @@ fn list(path: &Path) -> Result<String, String> {
             let name = entry.file_name().to_string_lossy().to_string();
             match entry.metadata() {
                 Ok(info) if info.is_file() => (true, format!("{name} ({} bytes)", info.len())),
+                Ok(info) if info.is_symlink() => (true, format!("{name} (link)")),
                 _ => (false, format!("{name}/")),
             }
         })
@@ -526,19 +541,26 @@ mod tests {
         let t = Temp::new("paths");
         t.write("a.txt", "a");
         let link = t.0.join("project").join("link");
-        let made = std::process::Command::new("cmd").arg("/c").arg("mklink").arg("/J").arg(&link).arg(&t.0).output().unwrap();
-        assert!(made.status.success());
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd").arg("/c").arg("mklink").arg("/J").arg(&link).arg(&t.0).output().unwrap().status.success());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&t.0, &link).unwrap();
 
         let shown = t.1.shown();
-        for ok in ["a.txt", "./sub/../a.txt", "new/deep/b.txt", &format!("{shown}\\a.txt"), &shown.to_uppercase()] {
+        let below = |name: &str| format!("{shown}{MAIN_SEPARATOR}{name}");
+        for ok in ["a.txt", "./sub/../a.txt", "new/deep/b.txt", &below("a.txt"), &shown] {
             assert!(t.1.find(ok).is_ok_and(|p| p.starts_with(&t.1.0)), "{ok}");
         }
-        for bad in [
-            "../secret.txt", "sub/../../secret.txt", "..\\secret.txt", "C:\\Windows\\win.ini", "C:win.ini", "/Windows/win.ini",
-            "\\\\server\\share\\x", "\\\\?\\C:\\Windows\\win.ini", "link/secret.txt", "link/new.txt", "link",
-            "a.txt:hidden", "NUL", "sub/con.txt", "com1", "a.txt.", "a.txt ./x", &format!("{shown}-other\\x"), &format!("{shown}\\..\\secret.txt"),
-        ] {
-            assert!(t.1.find(bad).is_err(), "{bad}");
+        let mut bad = vec!["../secret.txt", "sub/../../secret.txt", "..\\secret.txt", "/Windows/win.ini", "/", "link/secret.txt", "link/new.txt", "link", "\\\\server\\share\\x"];
+        if cfg!(windows) {
+            assert!(t.1.find(&shown.to_uppercase()).is_ok());
+            bad.extend(["C:\\Windows\\win.ini", "C:win.ini", "\\\\?\\C:\\Windows\\win.ini", "a.txt:hidden", "NUL", "sub/con.txt", "com1", "a.txt.", "a.txt ./x"]);
+        } else {
+            assert!(t.1.find("a:b").is_ok());
+            bad.extend(["/etc/passwd", "~/x", "sub\\a.txt", "//etc/passwd"]);
+        }
+        for bad in bad.into_iter().map(String::from).chain([format!("{shown}-other{MAIN_SEPARATOR}x"), below(&format!("..{MAIN_SEPARATOR}secret.txt"))]) {
+            assert!(t.1.find(&bad).is_err(), "{bad}");
         }
         for tool in ["read_file", "write_file", "edit_file", "list_files"] {
             let args = json!({ "path": "link/secret.txt", "content": "x", "old_text": "secret", "new_text": "x" });
@@ -555,7 +577,7 @@ mod tests {
         for bad in ["project", "project/sub", ".", "secret.txt", "missing"] {
             assert!(Folder::open(t.0.join(bad).to_str().unwrap(), &private).is_err(), "{bad}");
         }
-        assert!(Folder::open("C:\\", &[]).is_err());
+        assert!(Folder::open(if cfg!(windows) { "C:\\" } else { "/" }, &[]).is_err());
         assert!(!t.1.shown().contains('?'));
     }
 
@@ -580,6 +602,20 @@ mod tests {
         t.write("win.txt", "changed by the user");
         assert!(stale.perform(&t.1, 100).unwrap_err().contains("in the meantime"));
         assert_eq!(t.read("win.txt"), "changed by the user");
+
+        // A changed program can still be started, and nobody else may read a private file.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for rights in [0o755, 0o600] {
+                t.write("run", "a");
+                let file = t.0.join("project/run");
+                fs::set_permissions(&file, fs::Permissions::from_mode(rights)).unwrap();
+                t.run("write_file", json!({ "path": "run", "content": "b" })).unwrap();
+                assert_eq!((t.read("run").as_str(), fs::metadata(&file).unwrap().permissions().mode() & 0o777), ("b", rights));
+                fs::remove_file(&file).unwrap();
+            }
+        }
 
         t.write("twice.txt", "x x");
         fs::create_dir(t.0.join("project/.git")).unwrap();
@@ -623,7 +659,8 @@ mod tests {
         for safe in ["new.py", "docs/new.md", "Makefile"] {
             assert_eq!(write(safe).not_safe(&t.1), None, "{safe}");
         }
-        for asks in ["old.txt", "run.BAT", "tools/x.ps1", ".env", ".vscode/tasks.json", "app.lnk"] {
+        let started = if cfg!(windows) { ["run.BAT", "tools/x.ps1", "app.lnk"] } else { ["run.SH", "tools/x.service", "app.desktop"] };
+        for asks in ["old.txt", ".env", ".vscode/tasks.json"].iter().chain(&started) {
             assert!(write(asks).not_safe(&t.1).is_some(), "{asks}");
         }
         for (tool, title) in [("list_files", "List the files in the folder?"), ("read_file", "Read old.txt?"), ("search_files", "Search the files in the folder for \"a\"?")] {

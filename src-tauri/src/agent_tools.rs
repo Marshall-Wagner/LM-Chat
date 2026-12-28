@@ -252,11 +252,25 @@ fn map_rgb(img: &DynamicImage, f: impl Fn([f32; 3]) -> [f32; 3]) -> DynamicImage
 }
 
 fn load_font() -> Result<FontVec, String> {
-    let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-    ["segoeui.ttf", "arial.ttf"]
+    fonts()
         .iter()
-        .find_map(|file| FontVec::try_from_vec(std::fs::read(format!("{dir}\\Fonts\\{file}")).ok()?).ok())
+        .find_map(|file| FontVec::try_from_vec(std::fs::read(file).ok()?).ok())
         .ok_or_else(|| "No font was found on this computer.".into())
+}
+
+#[cfg(windows)]
+fn fonts() -> Vec<String> {
+    let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    ["segoeui.ttf", "arial.ttf"].map(|file| format!("{dir}\\Fonts\\{file}")).into()
+}
+
+#[cfg(not(windows))]
+fn fonts() -> Vec<String> {
+    // The usual font of the desktop, then some that most distributions have.
+    let usual = crate::terminal::program("fc-match").args(["-f", "%{file}", "sans-serif"]).output();
+    let usual = usual.map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string()).unwrap_or_default();
+    let others = ["truetype/dejavu/DejaVuSans.ttf", "truetype/liberation/LiberationSans-Regular.ttf", "truetype/noto/NotoSans-Regular.ttf", "dejavu-sans-fonts/DejaVuSans.ttf"];
+    std::iter::once(usual).chain(others.map(|file| format!("/usr/share/fonts/{file}"))).collect()
 }
 
 fn draw_text(img: &mut RgbaImage, font: &FontVec, text: &str, (x, y): (f32, f32), size: f32, color: Rgba<u8>) {

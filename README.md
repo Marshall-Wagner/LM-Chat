@@ -12,7 +12,7 @@ Cherry Studio doesn't encrypt chats on disk, and I wanted a similar app that doe
 
 So LM Chat can encrypt your messages with a passphrase, agents ask before each step unless you allow the safe ones, and the app checks how much context the loaded model really has.
 
-This is an early version (0.1.0), made for and tested on Windows 11. No outside expert has reviewed the encryption or the safety checks yet. The screenshots show the real app with made-up chats.
+This is an early version (0.1.0), made for and tested on Windows 11. A Linux version is in the works and has hardly been tested yet. No outside expert has reviewed the encryption or the safety checks yet. The screenshots show the real app with made-up chats.
 
 [What it does](#what-it-does) | [How it is built](#how-it-is-built) | [Getting started](#getting-started) | [Details](#details) | [Known limits](#known-limits)
 
@@ -20,7 +20,7 @@ This is an early version (0.1.0), made for and tested on Windows 11. No outside 
 
 ### Agents that ask first
 
-An agent can read, search and change files and run PowerShell commands in a folder you choose. Before each step it shows what it wants to do, and nothing happens until you allow it. If you like, [safe steps](#safe-steps) run without asking.
+An agent can read, search and change files and run commands in a folder you choose. Before each step it shows what it wants to do, and nothing happens until you allow it. If you like, [safe steps](#safe-steps) run without asking.
 
 ![An agent asks before it changes a line of code, with the old and the new line](docs/screenshots/approval.png)
 
@@ -65,9 +65,9 @@ Argon2id turns the passphrase into a key for AES-256-GCM. The database also need
 
 ### Agents
 
-A lot of the Rust code is there to keep agents in check. Before a command runs, [inspect.rs](src-tauri/src/inspect.rs) has PowerShell's own parser take it apart. If it isn't clearly harmless, you are asked. Mistakes like `$PATH` where `$env:PATH` was meant go straight back to the model.
+A lot of the Rust code is there to keep agents in check. Before a command runs, [inspect.rs](src-tauri/src/inspect.rs) looks at what it would do. On Windows, PowerShell's own parser takes it apart. Bash can't do that, so on Linux [bash.rs](src-tauri/src/inspect/bash.rs) reads the command itself, and a test compares it with the real Bash on thousands of random commands. If a command isn't clearly harmless, you are asked. Mistakes like `$PATH` where `$env:PATH` was meant go straight back to the model.
 
-File paths come from the model too, so [folder_tools.rs](src-tauri/src/folder_tools.rs) follows them to where they really lead, links included, and refuses anything outside the folder. Commands run in a Windows job object ([terminal.rs](src-tauri/src/terminal.rs)). Stopping one also stops whatever it started.
+File paths come from the model too, so [folder_tools.rs](src-tauri/src/folder_tools.rs) follows them to where they really lead, links included, and refuses anything outside the folder. Stopping a command also stops whatever it started ([terminal.rs](src-tauri/src/terminal.rs)). Windows has job objects for that. On Linux, every program a command starts carries a mark by which it is found again.
 
 Small models like to repeat themselves. If the same step gives the same result three times, [repeats.rs](src-tauri/src/repeats.rs) stops the agent.
 
@@ -81,8 +81,8 @@ You need:
 
 - [Node.js LTS](https://nodejs.org)
 - [Rust](https://rustup.rs) (`rustup`)
-- Visual Studio C++ Build Tools
-- WebView2, which Windows 11 already has
+- On Windows: Visual Studio C++ Build Tools, and WebView2, which Windows 11 already has
+- On Ubuntu: `sudo apt install build-essential libwebkit2gtk-4.1-dev librsvg2-dev libxdo-dev patchelf`
 
 In the project folder:
 
@@ -100,7 +100,7 @@ cd src-tauri
 cargo test
 ```
 
-To build the installer, which ends up under `src-tauri/target/release/bundle/`:
+To build the installer, or on Linux the .deb, .rpm and AppImage packages, which end up under `src-tauri/target/release/bundle/`:
 
 ```bash
 npm run tauri build
@@ -113,12 +113,12 @@ npm run tauri build
 By default you approve every step. With "Auto-approve safe steps", these run without asking, in the task's folder only:
 
 - Listing, reading and searching files with the agent's own tools
-- Creating new files, except hidden ones and kinds that Windows can start directly
-- Commands made up only of ones known to just look, such as `Get-ChildItem`, `Get-Content`, `Select-String` and `git status` in an ordinary repository, and creating folders
+- Creating new files, except hidden ones and kinds that the system can start directly
+- Commands made up only of ones known to just look, such as `Get-ChildItem`, `Get-Content` and `Select-String` on Windows, `ls`, `cat` and `grep` on Linux, and `git status` in an ordinary repository, and creating folders
 
 Everything else asks: changing or deleting existing files, running programs or scripts, anything outside the folder, and any command that can't be fully understood in advance. The model can't influence this.
 
-Commands run in the newest PowerShell 7 (or later) on the computer, or in Windows PowerShell 5.1 if there is none.
+On Windows, commands run in the newest PowerShell 7 (or later) on the computer, or in Windows PowerShell 5.1 if there is none. On Linux they run in Bash.
 
 ### Plan and Act
 
@@ -159,12 +159,12 @@ LM Chat has no account and no usage tracking. It connects to the servers you add
 
 ## Known limits
 
-- Windows only
+- The Linux version is new and little tested
 - File changes made by an agent can't be undone in the app, so use it in a folder with version control
 - A command you allow can reach files outside the folder. Read it before you allow it
 - Long chats lose their oldest messages. There is no summary of them
 - If a server doesn't say how much context a model has and LM Chat doesn't know the model either, it assumes 8k. Click the number at the top to change it
-- Overlay programs such as RivaTuner Statistics Server can crash the web view. LM Chat recovers, and gives up after several crashes in a minute
+- On Windows, overlay programs such as RivaTuner Statistics Server can crash the web view. LM Chat recovers, and gives up after several crashes in a minute
 - The installer is not signed, so Windows may warn about it
 
 ## License
