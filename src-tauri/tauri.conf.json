@@ -14,8 +14,7 @@
       {
         "title": "LM Chat",
         "width": 1100,
-        "height": 720,
-        "devtools": true
+        "height": 720
       }
     ],
     "security": {
