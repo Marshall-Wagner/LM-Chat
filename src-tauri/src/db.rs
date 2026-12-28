@@ -34,6 +34,8 @@ pub struct ConversationRow {
     pub persona: Option<String>,
     /// Folder the agent may work in
     pub folder: Option<String>,
+    /// Which steps of an agent need the user's approval: ask (all of them) | auto (not the safe ones)
+    pub approval: String,
 }
 
 /// An assistant or agent made by the user.
@@ -58,6 +60,8 @@ pub struct MessageRow {
     /// Replies only: length and speed, if known.
     pub tokens: Option<i64>,
     pub tokens_per_sec: Option<f64>,
+    /// Estimated cost in US dollars, if the price was known.
+    pub cost: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,9 +159,11 @@ impl Db {
         for (table, column, kind) in [
             ("messages", "tokens", "INTEGER"),
             ("messages", "tokens_per_sec", "REAL"),
+            ("messages", "cost", "REAL"),
             ("conversations", "kind", "TEXT NOT NULL DEFAULT 'chat'"),
             ("conversations", "persona", "TEXT"),
             ("conversations", "folder", "TEXT"),
+            ("conversations", "approval", "TEXT NOT NULL DEFAULT 'ask'"),
         ] {
             let exists: bool = conn
                 .query_row(
@@ -294,7 +300,7 @@ impl Db {
     // Conversations
 
     pub fn list_conversations(&self) -> Result<Vec<ConversationRow>, String> {
-        let mut stmt = self.conn.prepare("SELECT id, title, system_prompt_enc, provider_id, model, temperature, created_at, kind, persona, folder FROM conversations ORDER BY created_at DESC").map_err(|e| e.to_string())?;
+        let mut stmt = self.conn.prepare("SELECT id, title, system_prompt_enc, provider_id, model, temperature, created_at, kind, persona, folder, approval FROM conversations ORDER BY created_at DESC").map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(ConversationRow {
@@ -308,6 +314,7 @@ impl Db {
                     kind: r.get(7)?,
                     persona: r.get(8)?,
                     folder: r.get(9)?,
+                    approval: r.get(10)?,
                 })
             })
             .map_err(|e| e.to_string())?
@@ -388,6 +395,13 @@ impl Db {
         Ok(())
     }
 
+    pub fn set_approval(&self, id: i64, approval: &str) -> Result<(), String> {
+        self.conn
+            .execute("UPDATE conversations SET approval=?1 WHERE id=?2", params![approval, id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn delete_conversation(&self, id: i64) -> Result<(), String> {
         self.conn.execute("DELETE FROM messages WHERE conversation_id=?1", params![id]).map_err(|e| e.to_string())?;
         self.conn.execute("DELETE FROM conversations WHERE id=?1", params![id]).map_err(|e| e.to_string())?;
@@ -438,7 +452,7 @@ impl Db {
     // Messages
 
     pub fn list_messages(&self, conversation_id: i64) -> Result<Vec<MessageRow>, String> {
-        let mut stmt = self.conn.prepare("SELECT id, conversation_id, role, content_enc, created_at, tokens, tokens_per_sec FROM messages WHERE conversation_id=?1 ORDER BY id").map_err(|e| e.to_string())?;
+        let mut stmt = self.conn.prepare("SELECT id, conversation_id, role, content_enc, created_at, tokens, tokens_per_sec, cost FROM messages WHERE conversation_id=?1 ORDER BY id").map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![conversation_id], |r| {
                 Ok(MessageRow {
@@ -449,6 +463,7 @@ impl Db {
                     created_at: r.get(4)?,
                     tokens: r.get(5)?,
                     tokens_per_sec: r.get(6)?,
+                    cost: r.get(7)?,
                 })
             })
             .map_err(|e| e.to_string())?
@@ -475,12 +490,13 @@ impl Db {
         content_enc: &str,
         tokens: Option<i64>,
         tokens_per_sec: Option<f64>,
+        cost: Option<f64>,
     ) -> Result<(), String> {
         self.conn
             .execute(
-                "INSERT INTO messages (conversation_id, role, content_enc, created_at, tokens, tokens_per_sec) \
-                 SELECT ?1, 'assistant', ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM conversations WHERE id=?1)",
-                params![conversation_id, content_enc, now_ms(), tokens, tokens_per_sec],
+                "INSERT INTO messages (conversation_id, role, content_enc, created_at, tokens, tokens_per_sec, cost) \
+                 SELECT ?1, 'assistant', ?2, ?3, ?4, ?5, ?6 WHERE EXISTS (SELECT 1 FROM conversations WHERE id=?1)",
+                params![conversation_id, content_enc, now_ms(), tokens, tokens_per_sec, cost],
             )
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -550,6 +566,33 @@ impl Db {
             )
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Add to this month's estimated spending. Kept apart from the messages, so deleting
+    /// a chat doesn't change it.
+    pub fn add_spending(&self, cost: f64) -> Result<(), String> {
+        if cost > 0.0 {
+            self.conn
+                .execute(
+                    "INSERT INTO settings (key, value) VALUES ('spent:' || strftime('%Y-%m', 'now', 'localtime'), ?1) \
+                     ON CONFLICT(key) DO UPDATE SET value = CAST(value AS REAL) + excluded.value",
+                    params![cost],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Estimated spending this month, and in total.
+    pub fn spending(&self) -> Result<(f64, f64), String> {
+        self.conn
+            .query_row(
+                "SELECT TOTAL(CASE WHEN key = 'spent:' || strftime('%Y-%m', 'now', 'localtime') THEN CAST(value AS REAL) END), \
+                 TOTAL(CAST(value AS REAL)) FROM settings WHERE key LIKE 'spent:%'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -644,13 +687,28 @@ mod tests {
             )
             .unwrap();
         let db = tmp.open();
-        db.add_reply(1, "for a deleted conversation", None, None).unwrap();
+        db.add_reply(1, "for a deleted conversation", None, None, None).unwrap();
         assert_eq!(db.add_conversation("t", "", "agent"), Ok(1));
         db.set_folder(1, "C:\\work").unwrap();
-        db.add_reply(1, "new", Some(42), Some(12.5)).unwrap();
-        assert_eq!(tmp.open().list_conversations().unwrap()[0].folder.as_deref(), Some("C:\\work"));
+        db.add_reply(1, "new", Some(42), Some(12.5), Some(0.25)).unwrap();
+        assert_eq!(db.list_conversations().unwrap()[0].approval, "ask");
+        db.set_approval(1, "auto").unwrap();
+        let chat = &tmp.open().list_conversations().unwrap()[0];
+        assert_eq!((chat.folder.as_deref(), chat.approval.as_str()), (Some("C:\\work"), "auto"));
         let rows = tmp.open().list_messages(1).unwrap(); // opening twice must work too
-        let got: Vec<_> = rows.iter().map(|m| (m.content_enc.as_str(), m.tokens, m.tokens_per_sec)).collect();
-        assert_eq!(got, [("old", None, None), ("new", Some(42), Some(12.5))]);
+        let got: Vec<_> = rows.iter().map(|m| (m.content_enc.as_str(), m.tokens, m.tokens_per_sec, m.cost)).collect();
+        assert_eq!(got, [("old", None, None, None), ("new", Some(42), Some(12.5), Some(0.25))]);
+    }
+
+    #[test]
+    fn spending_adds_up() {
+        let tmp = TempDb::new("spending");
+        let db = tmp.open();
+        assert_eq!(db.spending(), Ok((0.0, 0.0)));
+        db.set_setting("spent:2020-01", "1.5").unwrap();
+        for cost in [0.25, 0.0, 0.5] {
+            db.add_spending(cost).unwrap();
+        }
+        assert_eq!(db.spending(), Ok((0.75, 2.25)));
     }
 }

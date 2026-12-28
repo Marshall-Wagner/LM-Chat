@@ -92,8 +92,8 @@ export default function PersonaEditor({ mode, persona, tools, onSaved, onDeleted
             <span style={{ marginTop: 6 }}>Files and commands</span>
             {toolGrid(tools.filter((t) => t.needs_folder))}
             <span>
-              These work in a folder you choose for each task. You are asked before a file is changed or a command
-              runs. Files the agent reads are sent to the model's provider.
+              These work in a folder you choose for each task. You are asked before every step, unless you let safe
+              steps run on their own. Files the agent reads are sent to the model's provider.
             </span>
           </div>
         )}

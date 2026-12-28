@@ -13,16 +13,21 @@ import {
   vault_disable,
   providerApiKey,
 } from '../lib/api';
+import { SERVICES } from '../lib/services';
+import CostsCard, { PriceFor } from './CostsCard';
+import FallbackModelCard from './FallbackModelCard';
 
 interface Props {
   providers: ProviderRow[];
   refreshProviders: () => Promise<void>;
+  /** Set when the user came here to look at a price. */
+  priceFor: PriceFor | null;
   onToast: (kind: 'info' | 'ok' | 'warn' | 'err', text: string) => void;
 }
 
 const KINDS = ['openai-compatible', 'lm-studio', 'ollama'];
 
-export default function SettingsView({ providers, refreshProviders, onToast }: Props) {
+export default function SettingsView({ providers, refreshProviders, priceFor, onToast }: Props) {
   const [editing, setEditing] = useState<Partial<ProviderRow> | null>(null);
   const [fallbackOrder, setFallbackOrder] = useState<string>('');
   const [fallbackEnabled, setFallbackEnabled] = useState(false);
@@ -40,6 +45,10 @@ export default function SettingsView({ providers, refreshProviders, onToast }: P
   const [oldPass, setOldPass] = useState('');
   const [showChange, setShowChange] = useState(false);
   const [vaultBusy, setVaultBusy] = useState(false);
+
+  useEffect(() => {
+    if (priceFor) document.getElementById('costs')?.scrollIntoView();
+  }, [priceFor]);
 
   useEffect(() => {
     vault_status().then((s) => setVaultEnabled(s.enabled)).catch(() => {});
@@ -67,9 +76,19 @@ export default function SettingsView({ providers, refreshProviders, onToast }: P
   const startAdd = () => {
     setEditing({ id: -1 });
     setName('');
-    setBaseUrl('http://localhost:1234/v1');
+    setBaseUrl(SERVICES[0].url);
     setApiKey('');
-    setKind('lm-studio');
+    setKind(SERVICES[0].kind);
+    setTestResult(null);
+  };
+
+  const service = SERVICES.find((s) => s.url === baseUrl.trim());
+  const pickService = (url: string) => {
+    const next = SERVICES.find((s) => s.url === url);
+    setBaseUrl(url);
+    setKind(next?.kind ?? 'openai-compatible');
+    // Keep a name the user typed in.
+    if (!name.trim() || SERVICES.some((s) => s.name === name)) setName(next?.name ?? '');
     setTestResult(null);
   };
 
@@ -212,6 +231,15 @@ export default function SettingsView({ providers, refreshProviders, onToast }: P
 
         {editing && (
           <div style={{ marginTop: 12, borderTop: '1px solid var(--border)', paddingTop: 12 }}>
+            {editing.id === -1 && (
+              <div className="form-row">
+                <label>Service</label>
+                <select aria-label="Service" value={service?.url ?? ''} onChange={(e) => pickService(e.target.value)}>
+                  {SERVICES.map((s) => <option key={s.url} value={s.url}>{s.name}</option>)}
+                  <option value="">Other</option>
+                </select>
+              </div>
+            )}
             <div className="form-row">
               <label>Name</label>
               <input type="text" value={name} onChange={(e) => setName(e.target.value)} placeholder="My LM Studio" />
@@ -222,8 +250,17 @@ export default function SettingsView({ providers, refreshProviders, onToast }: P
             </div>
             <div className="form-row">
               <label>API key</label>
-              <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={editing.api_key_enc ? '•••••••• (saved, type to replace)' : 'Optional'} />
+              <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={editing.api_key_enc ? '•••••••• (saved, type to replace)' : service?.keys ? 'Needed for this service' : 'Optional'} />
             </div>
+            {service?.keys && (
+              <div className="form-row">
+                <label />
+                <span className="hint">
+                  Get a key at <span className="mono">{service.keys}</span>. {service.note} The key is stored on this computer. Turn on
+                  encryption below to protect it.
+                </span>
+              </div>
+            )}
             <div className="form-row">
               <label>Type</label>
               <select value={kind} onChange={(e) => setKind(e.target.value)}>
@@ -256,7 +293,7 @@ export default function SettingsView({ providers, refreshProviders, onToast }: P
 
       {providers.length > 0 && (
         <div className="card">
-          <h3>Fallback chain</h3>
+          <h3>Fallback chain for chats</h3>
           <p style={{ color: 'var(--muted)', marginTop: 0 }}>
             If the selected provider fails, LM Chat can send the conversation to the next provider below
             that has the same model. This includes any cloud providers in the list. Use ▲▼ to reorder.
@@ -275,6 +312,9 @@ export default function SettingsView({ providers, refreshProviders, onToast }: P
           ))}
         </div>
       )}
+
+      {providers.length > 0 && <FallbackModelCard providers={providers} onToast={onToast} />}
+      <CostsCard key={priceFor ? `${priceFor.providerId} ${priceFor.model}` : ''} providers={providers} initial={priceFor} onToast={onToast} />
 
       <div className="card">
         <h3>Security</h3>

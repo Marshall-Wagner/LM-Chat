@@ -1,4 +1,4 @@
-// Runs one PowerShell command for an agent. The caller has already asked the user.
+// Runs one PowerShell command. The caller has already made sure that it is allowed.
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::Path;
@@ -22,6 +22,11 @@ pub struct Output {
 /// Run a command in `dir`. It gets no input. Everything it started is closed when
 /// it ends, runs out of time, or this future is dropped.
 pub async fn run(command: &str, dir: &Path, limit: Duration) -> Result<Output, String> {
+    run_with(command, dir, limit, &[]).await
+}
+
+/// `run` with additional environment variables.
+pub async fn run_with(command: &str, dir: &Path, limit: Duration, variables: &[(&str, &str)]) -> Result<Output, String> {
     let script = format!(
         "$ProgressPreference = 'SilentlyContinue'\n\
          [Console]::OutputEncoding = $OutputEncoding = New-Object Text.UTF8Encoding $false\n\
@@ -32,6 +37,7 @@ pub async fn run(command: &str, dir: &Path, limit: Duration) -> Result<Output, S
     let mut child = tokio::process::Command::new(format!("{windows}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-Command", &script])
         .current_dir(dir)
+        .envs(variables.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

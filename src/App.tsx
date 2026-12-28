@@ -4,6 +4,7 @@ import SettingsView from './components/SettingsView';
 import TranslateView from './components/TranslateView';
 import LockScreen from './components/LockScreen';
 import { ToastStack, useToasts } from './components/Toasts';
+import { PriceFor } from './components/CostsCard';
 import ErrorBoundary from './components/ErrorBoundary';
 import {
   ConversationRow,
@@ -17,6 +18,7 @@ import {
   listPersonas,
   listProviders,
   listTools,
+  patchConversation,
   vault_status,
 } from './lib/api';
 import { AGENTS, ASSISTANTS, toPersona } from './lib/presets';
@@ -60,6 +62,8 @@ export default function App() {
   const [open, setOpen] = useState<Record<Mode, number | null>>({ chat: null, agent: null });
   const [view, setView] = useState<View>('chat');
   const [translatorUsed, setTranslatorUsed] = useState(false);
+  const [priceFor, setPriceFor] = useState<PriceFor | null>(null);
+  const [renaming, setRenaming] = useState<{ id: number; title: string } | null>(null);
   // null until we know whether a passphrase is needed
   const [locked, setLocked] = useState<boolean | null>(null);
 
@@ -117,6 +121,7 @@ export default function App() {
 
   const show = (id: View) => {
     setView(id);
+    setPriceFor(null);
     if (id === 'translate') setTranslatorUsed(true);
   };
 
@@ -125,6 +130,20 @@ export default function App() {
       const id = await addConversation(text.title, builtIn[0].systemPrompt, mode);
       await refreshConversations();
       select(id);
+    } catch (e) {
+      onToast('err', String(e));
+    }
+  };
+
+  const rename = async () => {
+    if (!renaming) return;
+    const { id } = renaming;
+    const title = renaming.title.trim();
+    setRenaming(null);
+    if (!title || title === conversations.find((c) => c.id === id)?.title) return;
+    try {
+      await patchConversation(id, { title });
+      setConversations((cs) => cs.map((c) => (c.id === id ? { ...c, title } : c)));
     } catch (e) {
       onToast('err', String(e));
     }
@@ -165,12 +184,44 @@ export default function App() {
             {listed.length === 0 && <div style={{ color: 'var(--muted)', padding: 12, fontSize: 13 }}>{text.none}</div>}
             {listed.map((c) => (
               <div key={c.id} className={`conv-item ${active?.id === c.id ? 'active' : ''}`} onClick={() => select(c.id)}>
-                <span className="title">{c.title}</span>
+                {renaming?.id === c.id ? (
+                  <input
+                    type="text"
+                    aria-label="New name"
+                    value={renaming.title}
+                    autoFocus
+                    maxLength={200}
+                    onFocus={(e) => e.target.select()}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => setRenaming({ id: c.id, title: e.target.value })}
+                    onBlur={rename}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') rename();
+                      if (e.key === 'Escape') setRenaming(null);
+                    }}
+                  />
+                ) : (
+                  <span className="title" title={`${c.title} (double-click to rename)`} onDoubleClick={() => setRenaming({ id: c.id, title: c.title })}>
+                    {c.title}
+                  </span>
+                )}
                 {runs[c.id] && active?.id !== c.id && (
                   <span
                     className={runs[c.id].approval ? 'waiting-dot' : 'pending-dot'}
                     title={runs[c.id].approval ? 'Waiting for your approval' : 'Working'}
                   />
+                )}
+                {renaming?.id !== c.id && (
+                  <button
+                    className="small rename"
+                    onClick={(e) => { e.stopPropagation(); setRenaming({ id: c.id, title: c.title }); }}
+                    title="Rename"
+                    aria-label="Rename"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M4 20l1-4L16 5l3 3L8 19zM14 7l3 3" />
+                    </svg>
+                  </button>
                 )}
                 <button
                   className="small danger"
@@ -196,7 +247,7 @@ export default function App() {
         <main className="main">
           {view === 'settings' ? (
             <ErrorBoundary name="Settings" key="settings">
-              <SettingsView providers={providers} refreshProviders={refreshProviders} onToast={onToast} />
+              <SettingsView providers={providers} refreshProviders={refreshProviders} priceFor={priceFor} onToast={onToast} />
             </ErrorBoundary>
           ) : active ? (
             <ErrorBoundary name={text.heading} key={active.id}>
@@ -213,6 +264,10 @@ export default function App() {
                 tools={tools}
                 refreshPersonas={refreshPersonas}
                 onChange={(patch) => setConversations((cs) => cs.map((c) => (c.id === active.id ? { ...c, ...patch } : c)))}
+                onPrices={(providerId, model) => {
+                  show('settings');
+                  setPriceFor({ providerId, model });
+                }}
                 onToast={onToast}
               />
             </ErrorBoundary>

@@ -1,8 +1,10 @@
 import { Fragment, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Approval,
+  ApprovalMode,
   ConversationRow,
   Mode,
+  ModelPrice,
   PlainMessage,
   ProviderRow,
   ToolInfo,
@@ -11,14 +13,17 @@ import {
   chooseFolder,
   detectContextSize,
   getSetting,
+  modelPrice,
   patchConversation,
   saveImage,
+  setApproval,
   setContextOverride,
   setSetting,
   stopReply,
   trimMessages,
 } from '../lib/api';
 import { useModels } from '../lib/models';
+import { about, dollars } from '../lib/money';
 import { Persona, toPersona } from '../lib/presets';
 import { Run } from '../lib/runs';
 import ApprovalCard from './ApprovalCard';
@@ -31,7 +36,7 @@ import {
 } from '../lib/defaults';
 
 /** The parts of a conversation that can be changed here. */
-type Settings = Partial<Pick<ConversationRow, 'provider_id' | 'model' | 'temperature' | 'system_prompt' | 'persona' | 'folder'>>;
+type Settings = Partial<Pick<ConversationRow, 'provider_id' | 'model' | 'temperature' | 'system_prompt' | 'persona' | 'folder' | 'approval'>>;
 
 interface Props {
   mode: Mode;
@@ -48,6 +53,8 @@ interface Props {
   tools: ToolInfo[];
   refreshPersonas: () => Promise<void>;
   onChange: (patch: Settings) => void;
+  /** Opens the settings to look at or change what a model costs. */
+  onPrices: (providerId: number, model: string) => void;
   onToast: (kind: 'info' | 'ok' | 'warn' | 'err', text: string) => void;
 }
 
@@ -55,7 +62,7 @@ const RESERVE_FOR_REPLY = 1024;
 
 export default function ChatView({
   mode, conversation, messages: saved, run, onLoad, onStart, onAnswer, providers, personas, tools, refreshPersonas,
-  onChange, onToast,
+  onChange, onPrices, onToast,
 }: Props) {
   const sending = !!run;
   // While a reply is being written its question may or may not be in the database yet.
@@ -155,6 +162,23 @@ export default function ChatView({
       .then((folder) => folder && onChange({ folder }))
       .catch((e) => onToast('err', String(e)));
 
+  const changeApproval = (approval: ApprovalMode) =>
+    setApproval(conversation.id, approval)
+      .then(() => onChange({ approval }))
+      .catch((e) => onToast('err', String(e)));
+
+  // undefined until it is looked up, null if it is not known
+  const [price, setPrice] = useState<ModelPrice | null | undefined>();
+  useEffect(() => {
+    setPrice(undefined);
+    if (providerId < 0 || !model) return;
+    let cancelled = false;
+    modelPrice(providerId, model).then((p) => !cancelled && setPrice(p)).catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [providerId, model]);
+
   // Load history and models
   useEffect(() => onLoad(conversation.id), [conversation.id, onLoad]);
 
@@ -222,6 +246,7 @@ export default function ChatView({
     () => Math.ceil(historyTexts.join('').length / 4) + (systemPrompt ? Math.ceil(systemPrompt.length / 4) : 0),
     [historyTexts, systemPrompt]
   );
+  const spent = saved.reduce((sum, m) => sum + (m.cost ?? 0), 0);
   const pct = ctxSize > 0 ? Math.min(100, Math.round((usedTokens / ctxSize) * 100)) : 0;
   const meterClass = pct >= 95 ? 'over' : pct >= 80 ? 'warn' : '';
 
@@ -415,6 +440,12 @@ export default function ChatView({
           <div className="meter-bar"><div className={`meter-fill ${meterClass}`} style={{ width: `${pct}%` }} /></div>
           <span className="mono">{fmt(ctxSize)}{ctxOverridden ? '*' : ''}</span>
         </div>
+
+        {(spent > 0 || price === null || (price && price.source !== 'local')) && (
+          <button className="small cost" title={costHint(spent, price, usedTokens, model)} onClick={() => onPrices(providerId, model)}>
+            {spent > 0 ? about(spent) : price ? '$0.00' : 'Set price'}
+          </button>
+        )}
       </div>
 
       <details style={{ borderBottom: '1px solid var(--border)', background: 'var(--panel)' }}>
@@ -440,6 +471,22 @@ export default function ChatView({
           <button className={`small ${conversation.folder ? '' : 'primary'}`} disabled={sending || locked} onClick={pickFolder}>
             {conversation.folder ? 'Change' : 'Choose folder'}
           </button>
+          {conversation.folder && (
+            <select
+              aria-label="Approval"
+              value={conversation.approval}
+              disabled={sending || locked}
+              onChange={(e) => changeApproval(e.target.value as ApprovalMode)}
+              title={
+                conversation.approval === 'auto'
+                  ? 'Runs without asking: reading, creating new files, and simple commands that only look at things in this folder. Everything else, and anything outside this folder, still asks.'
+                  : 'You approve every step, including reading files.'
+              }
+            >
+              <option value="ask">Ask about everything</option>
+              <option value="auto">Auto-approve safe steps</option>
+            </select>
+          )}
         </div>
       )}
 
@@ -588,8 +635,18 @@ function Steps({ steps, children }: { steps: string[]; children?: ReactNode }) {
 function replyStats(m: PlainMessage) {
   const speed = m.tokens_per_sec != null ? `${m.tokens_per_sec.toFixed(1)} tokens/s` : '';
   // Without a count from the server the speed is an estimate.
-  if (m.tokens == null) return speed && `about ${speed}`;
-  return [speed, `${m.tokens.toLocaleString()} tokens`].filter(Boolean).join(', ');
+  const parts = m.tokens == null ? [speed && `about ${speed}`] : [speed, `${m.tokens.toLocaleString()} tokens`];
+  return [...parts, about(m.cost)].filter(Boolean).join(', ');
+}
+
+/** Explains the cost shown at the top. */
+function costHint(spent: number, price: ModelPrice | null | undefined, tokens: number, model: string) {
+  if (!price) return `LM Chat doesn't know what ${model || 'this model'} costs. Click to get the price list or type the price in.`;
+  return [
+    `Estimated cost of this chat: ${dollars(spent)}.`,
+    `${model}: ${dollars(price.input)} in and ${dollars(price.output)} out per 1 million tokens.`,
+    `Your next message sends about ${tokens.toLocaleString()} tokens, or ${dollars((tokens * price.input) / 1e6)}, plus the reply.`,
+  ].join(' ');
 }
 
 /** Attached images, stored in the message text as markdown. */

@@ -1,7 +1,8 @@
 // File and terminal tools an agent can use in the folder the user chose. The file
-// tools can't leave that folder. Changes and commands need the user's approval.
+// tools can't leave that folder. The caller asks the user before anything is done.
 
 use crate::agent_tools::{num, Param, Tool};
+use crate::spelling::{closest, did_you_mean};
 use serde_json::Value;
 use std::fs;
 use std::io::ErrorKind;
@@ -27,25 +28,30 @@ pub const TOOLS: [Tool; 6] = [
 ];
 
 const MAX_FILE: u64 = 10 << 20;
+/// Kinds of files that Windows or PowerShell can start directly.
+const STARTED_BY_WINDOWS: [&str; 17] =
+    ["exe", "dll", "com", "scr", "msi", "bat", "cmd", "ps1", "psm1", "psd1", "ps1xml", "vbs", "wsf", "hta", "lnk", "url", "reg"];
 /// Folders that searching skips.
 const SKIP: [&str; 6] = [".git", "node_modules", "target", "dist", ".venv", "__pycache__"];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Answer {
     Once,
-    /// Also allow the other file changes in this reply.
-    AllChanges,
+    /// Also allow the other steps of this kind in this reply.
+    All,
     No,
 }
 
 /// What the user is asked to approve.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct Approval {
-    pub kind: &'static str, // command | change
+    pub kind: &'static str, // command | change | read | switch (to another model)
     pub title: String,
     pub removed: String,
     /// The command, or the new lines.
     pub added: String,
+    /// What the user should know before deciding.
+    pub notes: Vec<String>,
 }
 
 /// The folder the user chose, with links resolved.
@@ -77,7 +83,7 @@ impl Folder {
 
     /// Where a path given by the model leads. Anything outside the folder is an error,
     /// also by way of a link.
-    fn find(&self, given: &str) -> Result<PathBuf, String> {
+    pub fn find(&self, given: &str) -> Result<PathBuf, String> {
         let outside = || format!("{given} is outside the folder.");
         let shown = self.shown();
         let given_path = given.trim().replace('/', "\\");
@@ -117,6 +123,34 @@ impl Folder {
     fn name(&self, path: &Path) -> String {
         path.strip_prefix(&self.0).unwrap_or(path).to_string_lossy().replace('\\', "/")
     }
+
+    /// Files that `given` may be a misspelling of.
+    pub fn similar(&self, given: &str) -> Vec<String> {
+        let wanted = given.rsplit(['\\', '/']).next().unwrap_or_default();
+        let (mut files, mut folders) = (Vec::new(), vec![self.0.clone()]);
+        while let Some(dir) = folders.pop().filter(|_| files.len() < 20_000) {
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() && !SKIP.iter().any(|s| entry.file_name().eq_ignore_ascii_case(s)) => folders.push(entry.path()),
+                    Ok(kind) if kind.is_file() => files.push((entry.file_name().to_string_lossy().to_string(), self.name(&entry.path()))),
+                    _ => {}
+                }
+            }
+        }
+        // The right name in the wrong place comes first.
+        let mut names = vec![wanted];
+        names.extend(closest(wanted, files.iter().map(|(name, _)| name.as_str())));
+        let mut found: Vec<String> = Vec::new();
+        for name in names {
+            found.extend(files.iter().filter(|(file, _)| file.eq_ignore_ascii_case(name)).map(|(_, path)| path.clone()));
+        }
+        found.truncate(3);
+        found
+    }
+
+    fn missing(&self, given: &str) -> String {
+        format!("There is no file called {given} in the folder.{}", did_you_mean(&self.similar(given)))
+    }
 }
 
 /// Not a device (`NUL`), a hidden stream (`file:stream`) or a name Windows would change.
@@ -145,7 +179,13 @@ pub fn prepare(name: &str, args: &Value, folder: &Folder) -> Result<Action, Stri
     let subfolder = || folder.find(args["path"].as_str().unwrap_or_default());
     Ok(match name {
         "list_files" => Action::List(subfolder()?),
-        "read_file" => Action::Read(path()?, num(args, "first_line").unwrap_or(1.0).max(1.0) as usize),
+        "read_file" => {
+            let path = path()?;
+            if !path.exists() {
+                return Err(folder.missing(text("path")?));
+            }
+            Action::Read(path, num(args, "first_line").unwrap_or(1.0).max(1.0) as usize)
+        }
         "search_files" => {
             Action::Search(subfolder()?, Some(text("text")?).filter(|t| !t.trim().is_empty()).ok_or("text is missing")?.into())
         }
@@ -164,7 +204,7 @@ pub fn prepare(name: &str, args: &Value, folder: &Folder) -> Result<Action, Stri
         }
         "edit_file" => {
             let path = path()?;
-            let before = current(&path)?.ok_or("That file does not exist.")?;
+            let before = current(&path)?.ok_or_else(|| folder.missing(text("path").unwrap_or_default()))?;
             let (old, new) = (same_line_ends(text("old_text")?, &before), same_line_ends(text("new_text")?, &before));
             let after = match before.matches(old.as_str()).count() {
                 _ if old.is_empty() => return Err("old_text is empty".into()),
@@ -201,28 +241,45 @@ fn change(folder: &Folder, path: PathBuf, before: Option<String>, after: String)
 }
 
 impl Action {
-    /// None if no approval is needed.
-    pub fn approval(&self, folder: &Folder) -> Option<Approval> {
+    /// The question to put to the user.
+    pub fn question(&self, folder: &Folder) -> Approval {
+        let name = |path: &Path| visible(&folder.name(path));
+        let place = |path: &Path| Some(name(path)).filter(|n| !n.is_empty()).unwrap_or_else(|| "the folder".into());
+        let read = |title: String| Approval { kind: "read", title, ..Approval::default() };
         match self {
-            Action::Run { command, .. } => Some(Approval {
-                kind: "command",
-                title: "Run this command?".into(),
-                removed: String::new(),
-                added: command.clone(),
-            }),
+            Action::List(path) => read(format!("List the files in {}?", place(path))),
+            Action::Read(path, _) => read(format!("Read {}?", name(path))),
+            Action::Search(path, wanted) => read(format!("Search the files in {} for \"{}\"?", place(path), visible(&first_line(wanted, 80)))),
+            Action::Run { command, .. } => {
+                Approval { kind: "command", title: "Run this command?".into(), added: command.clone(), ..Approval::default() }
+            }
             Action::Change { path, before, after } => {
-                let name = visible(&folder.name(path));
                 let (title, removed, added) = match before {
-                    None => (format!("Create {name}?"), String::new(), after.clone()),
+                    None => (format!("Create {}?", name(path)), String::new(), after.clone()),
                     Some(before) => {
                         let (line, removed, added) = changed_lines(before, after);
                         let place = if removed.is_empty() && added.is_empty() { "line endings".into() } else { format!("line {line}") };
-                        (format!("Change {name}, {place}?"), removed, added)
+                        (format!("Change {}, {place}?", name(path)), removed, added)
                     }
                 };
-                Some(Approval { kind: "change", title, removed: visible(&removed), added: visible(&added) })
+                Approval { kind: "change", title, removed: visible(&removed), added: visible(&added), ..Approval::default() }
             }
-            _ => None,
+        }
+    }
+
+    /// Why the user has to be asked even if safe steps are approved automatically. None
+    /// if this is one. Commands are checked by `inspect::check` instead.
+    pub fn not_safe(&self, folder: &Folder) -> Option<String> {
+        match self {
+            Action::List(_) | Action::Read(..) | Action::Search(..) => None,
+            Action::Run { .. } => Some("LM Chat could not check it.".into()),
+            Action::Change { before: Some(_), .. } => Some("It changes a file that exists already, and LM Chat can't undo that.".into()),
+            Action::Change { path, before: None, .. } => {
+                let name = folder.name(path).to_lowercase();
+                let hidden = name.split('/').any(|part| part.starts_with('.'));
+                let runs = name.rsplit_once('.').is_some_and(|(_, end)| STARTED_BY_WINDOWS.contains(&end));
+                (hidden || runs).then(|| "Windows or other programs may run or read files like this one on their own.".into())
+            }
         }
     }
 
@@ -482,7 +539,7 @@ mod tests {
     fn creating_and_editing() {
         let t = Temp::new("edit");
         let new = t.prepare("write_file", json!({ "path": "docs/new.txt", "content": "one\ntwo" })).unwrap();
-        let asked = new.approval(&t.1).unwrap();
+        let asked = new.question(&t.1);
         assert_eq!((asked.kind, asked.title.as_str(), asked.added.as_str()), ("change", "Create docs/new.txt?", "one\ntwo"));
         assert!(!t.0.join("project/docs").exists(), "nothing happens before approval");
         assert_eq!(new.perform(&t.1, 100).unwrap().0, "Created docs/new.txt");
@@ -490,7 +547,7 @@ mod tests {
 
         t.write("win.txt", "a\r\nb\r\nc\r\n");
         let edit = t.prepare("edit_file", json!({ "path": "win.txt", "old_text": "b\nc", "new_text": "B\nc" })).unwrap();
-        let asked = edit.approval(&t.1).unwrap();
+        let asked = edit.question(&t.1);
         assert_eq!((asked.title.as_str(), asked.removed.as_str(), asked.added.as_str()), ("Change win.txt, line 2?", "b", "B"));
         edit.perform(&t.1, 100).unwrap();
         assert_eq!(t.read("win.txt"), "a\r\nB\r\nc\r\n");
@@ -527,7 +584,30 @@ mod tests {
         assert_eq!(text, "[Lines 499 to 500 of 500.]\nline 499\nline 500\n");
         assert_eq!(t.run("list_files", json!({})).unwrap().1, "sub/\nlong.txt (4392 bytes)");
         assert_eq!(t.run("search_files", json!({ "text": "LINE 77" })).unwrap().1, "long.txt:77: line 77");
-        assert!(t.run("read_file", json!({ "path": "missing.txt" })).is_err());
+        t.write("screenshot.txt", "x");
+        for (given, hint) in [("missing.txt", "in the folder."), ("sshot.txt", "Did you mean screenshot.txt?"), ("sub/long.txt", "Did you mean long.txt?")] {
+            let error = t.run("read_file", json!({ "path": given })).unwrap_err();
+            assert!(error.starts_with(&format!("There is no file called {given}")) && error.ends_with(hint), "{error}");
+        }
+    }
+
+    #[test]
+    fn only_harmless_steps_are_safe() {
+        let t = Temp::new("harmless");
+        t.write("old.txt", "x");
+        let write = |path: &str| t.prepare("write_file", json!({ "path": path, "content": "y" })).unwrap();
+        for safe in ["new.py", "docs/new.md", "Makefile"] {
+            assert_eq!(write(safe).not_safe(&t.1), None, "{safe}");
+        }
+        for asks in ["old.txt", "run.BAT", "tools/x.ps1", ".env", ".vscode/tasks.json", "app.lnk"] {
+            assert!(write(asks).not_safe(&t.1).is_some(), "{asks}");
+        }
+        for (tool, title) in [("list_files", "List the files in the folder?"), ("read_file", "Read old.txt?"), ("search_files", "Search the files in the folder for \"a\"?")] {
+            let args = if tool == "read_file" { json!({ "path": "old.txt" }) } else { json!({ "text": "a" }) };
+            let step = t.prepare(tool, args).unwrap();
+            assert_eq!((step.not_safe(&t.1), step.question(&t.1).title.as_str(), step.question(&t.1).kind), (None, title, "read"));
+        }
+        assert!(t.prepare("run_command", json!({ "command": "ls" })).unwrap().not_safe(&t.1).is_some());
     }
 
     #[test]
@@ -536,12 +616,12 @@ mod tests {
         let run = |command: &str| t.prepare("run_command", json!({ "command": command, "seconds": 9999 }));
         let Ok(Action::Run { limit, .. }) = run("npm test") else { panic!() };
         assert_eq!(limit, Duration::from_secs(600));
-        assert_eq!(run("dir\ndel x").unwrap().approval(&t.1).unwrap().added, "dir\ndel x");
+        assert_eq!(run("dir\ndel x").unwrap().question(&t.1).added, "dir\ndel x");
         for bad in ["", "echo \u{202e}x", "echo \u{200b}", "echo \u{1b}[2J", "echo a\rdel b"] {
             assert!(run(bad).is_err(), "{bad:?}");
         }
         let file = t.prepare("write_file", json!({ "path": "a.js", "content": "a\u{202e}b" })).unwrap();
-        assert_eq!(file.approval(&t.1).unwrap().added, "a<U+202E>b");
+        assert_eq!(file.question(&t.1).added, "a<U+202E>b");
     }
 
     #[test]

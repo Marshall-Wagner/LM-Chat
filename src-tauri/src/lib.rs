@@ -5,14 +5,20 @@ mod crypto;
 mod db;
 mod folder_tools;
 mod images;
+mod inspect;
+mod prices;
 mod providers;
 mod recovery;
+mod repeats;
+mod responses;
 mod runs;
+mod spelling;
 mod terminal;
 mod vault;
 
 use folder_tools::{Answer, Approval, Folder};
 use futures_util::future::{Abortable, BoxFuture};
+use prices::{Price, PriceList};
 use runs::Runs;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -90,8 +96,74 @@ async fn test_connection(base_url: String, api_key: String) -> Result<usize, Str
 }
 
 #[tauri::command]
-async fn fetch_models(base_url: String, api_key: String) -> Result<Vec<providers::ModelInfo>, String> {
-    providers::fetch_models(&base_url, &api_key).await
+async fn fetch_models(state: State<'_, AppState>, base_url: String, api_key: String) -> Result<Vec<providers::ModelInfo>, String> {
+    let models = providers::fetch_models(&base_url, &api_key).await;
+    let list = PriceList::load(&state.lock().unwrap().db);
+    Ok(add_listed(models?, &list, &base_url))
+}
+
+/// Most services don't say what their models can do. The price list does.
+fn add_listed(mut models: Vec<providers::ModelInfo>, list: &PriceList, base_url: &str) -> Vec<providers::ModelInfo> {
+    for m in &mut models {
+        if let Some(listed) = list.find(base_url, &m.id) {
+            m.context_length = m.context_length.or(listed.context);
+            m.vision = m.vision.or(Some(listed.vision));
+        }
+    }
+    models
+}
+
+// Prices
+
+fn find_provider(store: &vault::Store, id: i64) -> Result<db::ProviderRow, String> {
+    store.db.list_providers()?.into_iter().find(|p| p.id == id).ok_or_else(|| "provider not found".into())
+}
+
+#[derive(serde::Serialize)]
+struct PriceListInfo {
+    /// 0 if it was never downloaded.
+    fetched_at: i64,
+    models: usize,
+}
+
+#[tauri::command]
+fn price_list_info(state: State<AppState>) -> PriceListInfo {
+    let list = PriceList::load(&state.lock().unwrap().db);
+    PriceListInfo { fetched_at: list.fetched_at, models: list.models() }
+}
+
+#[tauri::command]
+async fn refresh_price_list(state: State<'_, AppState>) -> Result<PriceListInfo, String> {
+    let list = PriceList::download().await?;
+    list.save(&state.lock().unwrap().db)?;
+    Ok(PriceListInfo { fetched_at: list.fetched_at, models: list.models() })
+}
+
+#[derive(serde::Serialize)]
+struct ModelPrice {
+    #[serde(flatten)]
+    price: Price,
+    source: &'static str, // own | local | list
+}
+
+/// None if the price is not known.
+#[tauri::command]
+fn model_price(state: State<AppState>, provider_id: i64, model: String) -> Result<Option<ModelPrice>, String> {
+    let store = state.lock().unwrap();
+    let provider = find_provider(&store, provider_id)?;
+    Ok(prices::price_of(&store.db, &provider, &model).map(|(price, source)| ModelPrice { price, source }))
+}
+
+/// None goes back to the price from the list.
+#[tauri::command]
+fn set_model_price(state: State<AppState>, provider_id: i64, model: String, price: Option<Price>) -> Result<(), String> {
+    prices::set_own(&state.lock().unwrap().db, provider_id, &model, price)
+}
+
+/// Estimated spending in US dollars this month, and in total.
+#[tauri::command]
+fn spending(state: State<AppState>) -> Result<(f64, f64), String> {
+    state.lock().unwrap().db.spending()
 }
 
 // Conversations
@@ -237,6 +309,15 @@ async fn choose_folder(
     Ok(Some(folder))
 }
 
+/// Which steps an agent has to ask about: `ask` (all of them) or `auto` (not the safe ones).
+#[tauri::command]
+fn set_approval(state: State<AppState>, id: i64, approval: String) -> Result<(), String> {
+    if !["ask", "auto"].contains(&approval.as_str()) {
+        return Err("unknown setting".into());
+    }
+    state.lock().unwrap().db.set_approval(id, &approval)
+}
+
 // Messages
 
 #[derive(serde::Serialize)]
@@ -248,6 +329,7 @@ struct PlainMessage {
     created_at: i64,
     tokens: Option<i64>,
     tokens_per_sec: Option<f64>,
+    cost: Option<f64>,
 }
 
 #[tauri::command]
@@ -264,6 +346,7 @@ fn list_messages(state: State<AppState>, conversation_id: i64) -> Result<Vec<Pla
             created_at: r.created_at,
             tokens: r.tokens,
             tokens_per_sec: r.tokens_per_sec,
+            cost: r.cost,
         })
         .collect())
 }
@@ -369,8 +452,16 @@ fn provider_chain(
     chain
 }
 
-/// `provider_chain` with the saved settings, and each provider's API key.
-fn providers_to_try(state: &AppState, selected: i64) -> Result<Vec<(db::ProviderRow, Result<String, String>)>, String> {
+/// A provider to send a chat to.
+struct Candidate {
+    row: db::ProviderRow,
+    api_key: Result<String, String>,
+    /// None if not known.
+    price: Option<Price>,
+}
+
+/// `provider_chain` with the saved settings, API keys and prices.
+fn providers_to_try(state: &AppState, selected: i64, model: &str) -> Result<Vec<Candidate>, String> {
     let store = state.lock().unwrap();
     let db = &store.db;
     // Fallback sends the text to other servers, so it is opt-in.
@@ -381,9 +472,10 @@ fn providers_to_try(state: &AppState, selected: i64) -> Result<Vec<(db::Provider
     };
     let chain: Vec<_> = provider_chain(db.list_providers()?, selected, fallback_order.as_deref())
         .into_iter()
-        .map(|p| {
-            let api_key = store.dec(&p.api_key_enc);
-            (p, api_key)
+        .map(|row| Candidate {
+            api_key: store.dec(&row.api_key_enc),
+            price: prices::price_of(db, &row, model).map(|(price, _)| price),
+            row,
         })
         .collect();
     if chain.is_empty() { Err("provider not found".into()) } else { Ok(chain) }
@@ -391,6 +483,23 @@ fn providers_to_try(state: &AppState, selected: i64) -> Result<Vec<(db::Provider
 
 /// Stands in for the rest of a reply that the user stopped.
 const STOPPED: &str = "Stopped.";
+
+/// A chat reply that is being written. Kept outside of `try_providers`, so nothing is
+/// lost if the user stops it.
+#[derive(Default)]
+struct Draft {
+    text: String,
+    price: Option<Price>,
+    /// An estimate until the reply is complete.
+    usage: providers::Usage,
+}
+
+impl Draft {
+    /// In US dollars. None if the price is not known.
+    fn cost(&self) -> Option<f64> {
+        self.price.map(|p| p.cost(&self.usage))
+    }
+}
 
 #[tauri::command]
 async fn chat_send(
@@ -402,32 +511,33 @@ async fn chat_send(
     let user_message = req.user_message()?;
     let conv_id = req.conversation_id;
 
-    let chain = providers_to_try(&state, req.provider_id)?;
+    let chain = providers_to_try(&state, req.provider_id, &req.model)?;
     let (_running, stopper) = runs.begin(conv_id)?;
     {
         let store = state.lock().unwrap();
         store.db.add_message(conv_id, "user", &store.enc(user_message)?)?;
     }
 
-    let mut text = String::new();
-    let stats = match Abortable::new(try_providers(&app, &req, chain, &mut text), stopper).await {
+    let mut draft = Draft::default();
+    let stats = match Abortable::new(try_providers(&app, &req, chain, &mut draft), stopper).await {
         Ok(result) => result?,
         Err(_) => {
-            text = format!("{}\n\n{STOPPED}", text.trim_end()).trim_start().to_string();
+            draft.text = format!("{}\n\n{STOPPED}", draft.text.trim_end()).trim_start().to_string();
             providers::ReplyStats::default()
         }
     };
 
     let store = state.lock().unwrap();
-    store.db.add_reply(conv_id, &store.enc(&text)?, stats.tokens, stats.tokens_per_sec)
+    store.db.add_spending(draft.cost().unwrap_or(0.0))?;
+    store.db.add_reply(conv_id, &store.enc(&draft.text)?, stats.tokens, stats.tokens_per_sec, draft.cost())
 }
 
-/// Send the conversation to the first provider that works. The reply goes into `text`.
+/// Send the conversation to the first provider that works. The reply goes into `draft`.
 async fn try_providers(
     app: &tauri::AppHandle,
     req: &ChatRequest,
-    chain: Vec<(db::ProviderRow, Result<String, String>)>,
-    text: &mut String,
+    chain: Vec<Candidate>,
+    draft: &mut Draft,
 ) -> Result<providers::ReplyStats, String> {
     let conv_id = req.conversation_id;
     let mut msgs = Vec::new();
@@ -437,7 +547,7 @@ async fn try_providers(
     msgs.extend(req.messages.iter().map(|(role, content)| images::api_message(role, content, req.see_images)));
 
     let mut failures: Vec<(String, String)> = Vec::new(); // (provider name, error)
-    for (p, api_key) in chain {
+    for Candidate { row: p, api_key, price } in chain {
         let api_key = match api_key {
             Ok(key) => key,
             Err(e) => {
@@ -461,23 +571,30 @@ async fn try_providers(
             }));
         }
 
-        text.clear();
+        let usage = providers::Usage { input: providers::estimate_input(&msgs), ..Default::default() };
+        *draft = Draft { text: String::new(), price, usage };
         let mut thinking = false;
-        let mut on_event = |event: providers::ChatEvent| match event {
-            providers::ChatEvent::Text(delta) => {
-                text.push_str(&delta);
-                let _ = app.emit("chat-chunk", serde_json::json!({ "conversation_id": conv_id, "delta": delta }));
+        let mut on_event = |event: providers::ChatEvent| {
+            draft.usage.output += 1; // about one token at a time
+            match event {
+                providers::ChatEvent::Text(delta) => {
+                    draft.text.push_str(&delta);
+                    let _ = app.emit("chat-chunk", serde_json::json!({ "conversation_id": conv_id, "delta": delta }));
+                }
+                providers::ChatEvent::Thinking if !thinking => {
+                    thinking = true;
+                    let _ = app.emit("chat-thinking", serde_json::json!({ "conversation_id": conv_id }));
+                }
+                providers::ChatEvent::Thinking => {}
             }
-            providers::ChatEvent::Thinking if !thinking => {
-                thinking = true;
-                let _ = app.emit("chat-thinking", serde_json::json!({ "conversation_id": conv_id }));
-            }
-            providers::ChatEvent::Thinking => {}
         };
         let result =
             providers::chat_stream(&p.base_url, &api_key, &req.model, &msgs, req.temperature, None, &mut on_event).await;
         match result {
-            Ok(done) => return Ok(done.stats),
+            Ok(done) => {
+                draft.usage = done.usage;
+                return Ok(done.stats);
+            }
             Err(e) => failures.push((p.name, e)),
         }
     }
@@ -485,8 +602,43 @@ async fn try_providers(
     Err(failures.swap_remove(0).1)
 }
 
-/// Like `chat_send`, but the model can use tools. Never falls back to another
-/// provider, because the task may include private images and files.
+/// The model that takes over from an agent that is stuck, as saved in the settings.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FallbackModel {
+    provider_id: i64,
+    model: String,
+    /// What the provider said about it when the user picked it.
+    context_length: Option<usize>,
+    vision: Option<bool>,
+}
+
+/// None if the user has not picked one, or the agent uses it already.
+fn agent_fallback(store: &vault::Store, req: &ChatRequest) -> Result<Option<agent::Model>, String> {
+    let saved = store.db.get_setting("agent_fallback")?.unwrap_or_default();
+    let Ok(f) = serde_json::from_str::<FallbackModel>(&saved) else { return Ok(None) };
+    if f.model.is_empty() || (f.provider_id, f.model.as_str()) == (req.provider_id, req.model.as_str()) {
+        return Ok(None);
+    }
+    // The provider may have been deleted since.
+    let Ok(provider) = find_provider(store, f.provider_id) else { return Ok(None) };
+    let list = PriceList::load(&store.db);
+    let listed = list.find(&provider.base_url, &f.model);
+    let own_context = store.db.get_setting(&format!("ctx_override:{}", f.model))?.and_then(|n| n.parse().ok()).filter(|n| *n > 0);
+    let context = own_context.or(f.context_length).or(listed.and_then(|l| l.context));
+    Ok(Some(agent::Model {
+        api_key: store.dec(&provider.api_key_enc)?,
+        price: prices::price_of(&store.db, &provider, &f.model).map(|(price, _)| price),
+        see_images: f.vision.or(listed.map(|l| l.vision)).unwrap_or(false),
+        context_size: context::detect_context_size(&f.model, context),
+        provider: provider.name,
+        base_url: provider.base_url,
+        name: f.model,
+    }))
+}
+
+/// Like `chat_send`, but the model can use tools. A task may include private images and
+/// files, so only the fallback model that the user picked for agents is ever used.
 #[tauri::command]
 async fn agent_send(
     app: tauri::AppHandle,
@@ -497,11 +649,19 @@ async fn agent_send(
     let user_message = req.user_message()?;
     let conv_id = req.conversation_id;
     let (_running, stopper) = runs.begin(conv_id)?;
-    let (provider, api_key, image, folder) = {
+    let (model, fallback, image, folder, auto_approve) = {
         let store = state.lock().unwrap();
-        let provider =
-            store.db.list_providers()?.into_iter().find(|p| p.id == req.provider_id).ok_or("provider not found")?;
-        let api_key = store.dec(&provider.api_key_enc)?;
+        let provider = find_provider(&store, req.provider_id)?;
+        let model = agent::Model {
+            api_key: store.dec(&provider.api_key_enc)?,
+            price: prices::price_of(&store.db, &provider, &req.model).map(|(price, _)| price),
+            see_images: req.see_images,
+            context_size: req.context_size,
+            provider: provider.name,
+            base_url: provider.base_url,
+            name: req.model.clone(),
+        };
+        let fallback = agent_fallback(&store, &req)?;
         // Work on the newest image: attached now, or the latest one in the conversation.
         let newest = |content: &str| images::split(content).1.last().map(|url| url.to_string());
         let mut image = newest(user_message);
@@ -513,13 +673,15 @@ async fn agent_send(
                 .rev()
                 .find_map(|m| newest(&store.dec(&m.content_enc).ok()?));
         }
-        let folder = store.db.list_conversations()?.into_iter().find(|c| c.id == conv_id).and_then(|c| c.folder);
-        let folder = folder
+        let chat = store.db.list_conversations()?.into_iter().find(|c| c.id == conv_id).ok_or("this task was deleted")?;
+        let auto_approve = chat.approval == "auto";
+        let folder = chat
+            .folder
             .filter(|_| req.tools.iter().any(|t| agent::needs_folder(t)))
             .map(|path| open_folder(&app, &path))
             .transpose()?;
         store.db.add_message(conv_id, "user", &store.enc(user_message)?)?;
-        (provider, api_key, image, folder)
+        (model, fallback, image, folder, auto_approve)
     };
 
     let mut thinking = false;
@@ -548,17 +710,15 @@ async fn agent_send(
         Box::pin(async move { answer.await.unwrap_or(Answer::No) })
     };
     let task = agent::Task {
-        base_url: &provider.base_url,
-        api_key: &api_key,
-        model: &req.model,
+        model,
+        fallback,
         system_prompt: &req.system_prompt,
         temperature: req.temperature,
         messages: &req.messages,
         tools: &req.tools,
-        see_images: req.see_images,
         image,
         folder,
-        context_size: req.context_size,
+        auto_approve,
     };
     let mut progress = agent::Progress::default();
     let note = match Abortable::new(agent::run(task, &mut progress, &ask, &mut on_event), stopper).await {
@@ -568,7 +728,8 @@ async fn agent_send(
     let reply = progress.reply(note)?;
 
     let store = state.lock().unwrap();
-    store.db.add_reply(conv_id, &store.enc(&reply)?, progress.stats.tokens, progress.stats.tokens_per_sec)
+    store.db.add_spending(progress.cost().unwrap_or(0.0))?;
+    store.db.add_reply(conv_id, &store.enc(&reply)?, progress.stats.tokens, progress.stats.tokens_per_sec, progress.cost())
 }
 
 /// Stop the reply being written in a conversation. What is there already is kept.
@@ -587,7 +748,7 @@ fn stop_all_replies(runs: State<Runs>) {
 fn answer_approval(runs: State<Runs>, conversation_id: i64, id: u64, answer: String) -> Result<(), String> {
     let answer = match answer.as_str() {
         "once" => Answer::Once,
-        "all" => Answer::AllChanges,
+        "all" => Answer::All,
         _ => Answer::No,
     };
     runs.answer(conversation_id, id, answer)
@@ -614,6 +775,7 @@ struct TranslateRequest {
 struct Translated {
     text: String,
     tokens_per_sec: Option<f64>,
+    cost: Option<f64>,
     /// The new history entry. None if the user stopped it.
     saved: Option<db::TranslationRow>,
 }
@@ -642,7 +804,7 @@ async fn translate(
     runs: State<'_, Runs>,
     req: TranslateRequest,
 ) -> Result<Translated, String> {
-    let chain = providers_to_try(&state, req.provider_id)?;
+    let chain = providers_to_try(&state, req.provider_id, &req.model)?;
     let (_running, stopper) = runs.begin(TRANSLATION)?;
     let chat = ChatRequest {
         provider_id: req.provider_id,
@@ -655,10 +817,14 @@ async fn translate(
         tools: Vec::new(),
         context_size: 0,
     };
-    let mut text = String::new();
-    let result = Abortable::new(try_providers(&app, &chat, chain, &mut text), stopper).await;
-    let text = without_thinking(&text).to_string();
-    let Ok(stats) = result else { return Ok(Translated { text, tokens_per_sec: None, saved: None }) };
+    let mut draft = Draft::default();
+    let result = Abortable::new(try_providers(&app, &chat, chain, &mut draft), stopper).await;
+    let text = without_thinking(&draft.text).to_string();
+    let cost = draft.cost();
+    if !matches!(result, Ok(Err(_))) {
+        state.lock().unwrap().db.add_spending(cost.unwrap_or(0.0))?;
+    }
+    let Ok(stats) = result else { return Ok(Translated { text, tokens_per_sec: None, cost, saved: None }) };
     let stats = stats?;
     if text.is_empty() {
         return Err("The model did not return a translation.".into());
@@ -674,7 +840,7 @@ async fn translate(
         result: text.clone(),
         created_at,
     };
-    Ok(Translated { text, tokens_per_sec: stats.tokens_per_sec, saved: Some(saved) })
+    Ok(Translated { text, tokens_per_sec: stats.tokens_per_sec, cost, saved: Some(saved) })
 }
 
 #[tauri::command]
@@ -774,6 +940,11 @@ pub fn run() {
             provider_api_key,
             test_connection,
             fetch_models,
+            price_list_info,
+            refresh_price_list,
+            model_price,
+            set_model_price,
+            spending,
             list_conversations,
             add_conversation,
             update_conversation,
@@ -794,6 +965,7 @@ pub fn run() {
             stop_all_replies,
             answer_approval,
             choose_folder,
+            set_approval,
             translate,
             list_translations,
             delete_translation,
@@ -877,6 +1049,27 @@ mod tests {
         // 9 was deleted; 3 was added after the order was saved.
         assert_eq!(chain_ids(2, Some("4,9,2,1")), [2, 4, 1, 3]);
         assert_eq!(chain_ids(2, Some("")), [2, 1, 3, 4]);
+    }
+
+    #[test]
+    fn the_fallback_model_for_agents() {
+        let tmp = db::TempDb::new("fallback");
+        let store = vault::Store::new(tmp.open()).unwrap();
+        let id = store.db.add_provider("Cloud", "https://ai.example/v1", "sk-key", "openai").unwrap();
+        let req = request(serde_json::json!([["user", "a"]]));
+        assert_eq!((req.provider_id, id), (1, 1));
+        let pick = |setting: &str| {
+            store.db.set_setting("agent_fallback", setting).unwrap();
+            agent_fallback(&store, &req).unwrap()
+        };
+        let model = pick(r#"{"providerId":1,"model":"big","contextLength":50000,"vision":null}"#).unwrap();
+        assert_eq!((model.name.as_str(), model.provider.as_str(), model.api_key.as_str()), ("big", "Cloud", "sk-key"));
+        assert_eq!((model.context_size, model.see_images, model.price), (50_000, false, None));
+        store.db.set_setting("ctx_override:big", "9000").unwrap();
+        assert_eq!(pick(r#"{"providerId":1,"model":"big","contextLength":50000,"vision":true}"#).unwrap().context_size, 9000);
+        for none in ["", r#"{"providerId":1,"model":""}"#, r#"{"providerId":1,"model":"m"}"#, r#"{"providerId":7,"model":"big"}"#] {
+            assert!(pick(none).is_none(), "{none}");
+        }
     }
 
     #[test]

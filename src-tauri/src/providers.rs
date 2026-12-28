@@ -1,5 +1,6 @@
 // Client for OpenAI-compatible servers: model list and streaming chat.
 
+use crate::responses;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -14,15 +15,36 @@ pub struct ModelInfo {
     pub vision: Option<bool>,
 }
 
-/// Server root without a trailing slash or `/v1`. Most servers document their
-/// base URL as `http://host/v1`, and every path below adds its own prefix.
-fn api_root(base_url: &str) -> &str {
-    let url = base_url.trim().trim_end_matches('/');
-    url.strip_suffix("/v1").unwrap_or(url).trim_end_matches('/')
+/// Services with their own address, by their id in the public price list.
+pub const KNOWN_SERVICES: [(&str, &str); 9] = [
+    ("openai", OPENAI),
+    ("anthropic", "https://api.anthropic.com/v1"),
+    ("google", "https://generativelanguage.googleapis.com/v1beta/openai"),
+    ("mistral", "https://api.mistral.ai/v1"),
+    ("xai", "https://api.x.ai/v1"),
+    ("groq", "https://api.groq.com/openai/v1"),
+    ("deepseek", "https://api.deepseek.com/v1"),
+    ("zai", "https://api.z.ai/api/paas/v4"),
+    ("moonshotai", "https://api.moonshot.ai/v1"),
+];
+
+const OPENAI: &str = "https://api.openai.com/v1";
+
+fn on_host(base_url: &str, host: &str) -> bool {
+    let rest = base_url.trim().split_once("://").map_or(base_url.trim(), |(_, rest)| rest);
+    rest.split(['/', ':']).next().is_some_and(|h| h.eq_ignore_ascii_case(host))
 }
 
-/// Fetch /v1/models from an OpenAI-compatible server.
-/// For OpenRouter-style servers we also try /api/v1/models for context_length.
+/// Address for a request. Most servers expect `/v1` in it, which people often leave out.
+/// If the address already names a version (`/v4`, `/v1beta/openai`), it is used as it is.
+fn endpoint(base_url: &str, path: &str) -> String {
+    let url = base_url.trim().trim_end_matches('/');
+    let mut folders = url.split_once("://").map_or(url, |(_, rest)| rest).split('/').skip(1);
+    let versioned = folders.any(|f| f.strip_prefix('v').is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit())));
+    if versioned { format!("{url}/{path}") } else { format!("{url}/v1/{path}") }
+}
+
+/// Fetch the model list from an OpenAI-compatible server.
 pub async fn fetch_models(base_url: &str, api_key: &str) -> Result<Vec<ModelInfo>, String> {
     let client = reqwest::Client::new();
     let get = |url: &str| {
@@ -30,78 +52,50 @@ pub async fn fetch_models(base_url: &str, api_key: &str) -> Result<Vec<ModelInfo
         if api_key.is_empty() { req } else { req.bearer_auth(api_key) }
     };
 
-    let url = format!("{}/v1/models", api_root(base_url));
-    let resp = get(&url).send().await.map_err(|e| e.to_string())?;
+    let url = endpoint(base_url, "models");
+    // Anthropic's model list is not part of its OpenAI-compatible interface.
+    let request = match on_host(base_url, "api.anthropic.com") {
+        true => client.get(format!("{url}?limit=1000")).header("x-api-key", api_key).header("anthropic-version", "2023-06-01"),
+        false => get(&url),
+    };
+    let resp = request.send().await.map_err(|e| e.to_string())?;
     let status = resp.status();
-    let body: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let body: Value = resp.json().await.unwrap_or_default();
 
     if !status.is_success() {
         return Err(format!("HTTP {}: {}", status.as_u16(), raw_body(&body)));
     }
     // Some servers answer unknown paths with 200 and an error body. `data` may be
     // null when no models are installed, so only a missing key is an error.
-    if body.get("data").is_none() {
+    let Some(data) = body.get("data") else {
         return Err(format!("{url} did not return a model list: {}", raw_body(&body)));
-    }
+    };
 
     let mut models: Vec<ModelInfo> = Vec::new();
-    if let Some(data) = body.get("data").and_then(|d| d.as_array()) {
-        for m in data {
-            if let Some(id) = m.get("id").and_then(|i| i.as_str()) {
-                models.push(ModelInfo { id: id.to_string(), context_length: None, vision: vision(m) });
-            }
+    for m in data.as_array().into_iter().flatten() {
+        if let Some(id) = m["id"].as_str() {
+            // Some servers include the context size.
+            let context = ["max_context_length", "context_length", "n_ctx"].iter().find_map(|field| m[field].as_u64());
+            models.push(ModelInfo {
+                id: id.to_string(),
+                context_length: context.filter(|c| *c > 0).map(|c| c as usize),
+                vision: vision(m),
+            });
         }
     }
 
-    // OpenRouter lists context_length per model here.
-    if base_url.contains("openrouter") || body.get("data").is_some() {
-        let or_url = format!("{}/api/v1/models", api_root(base_url));
-        if let Ok(or_resp) = get(&or_url).send().await {
-            if let Ok(or_body) = or_resp.json::<Value>().await {
-                if let Some(data) = or_body.get("data").and_then(|d| d.as_array()) {
-                    for m in data {
-                        let id = m.get("id").and_then(|i| i.as_str()).unwrap_or("");
-                        let ctx = m.get("context_length").and_then(|c| c.as_u64());
-                        if let Some(entry) = models.iter_mut().find(|e| e.id == id) {
-                            entry.context_length = ctx.map(|c| c as usize);
-                        } else if !id.is_empty() {
-                            models.push(ModelInfo { id: id.to_string(), context_length: ctx.map(|c| c as usize), vision: vision(m) });
-                        }
-                    }
-                }
-            }
-        }
+    // LM Studio says more about its models here.
+    let root = base_url.trim().trim_end_matches('/');
+    let root = root.strip_suffix("/v1").unwrap_or(root);
+    if root.split_once("://").map_or(root, |(_, rest)| rest).contains('/') {
+        return Ok(models);
     }
-
-    // Some servers include the context size in /v1/models.
-    for m in &body_data(&body) {
-        let id = m.get("id").and_then(|i| i.as_str()).unwrap_or("");
-        let ctx = m
-            .get("max_context_length")
-            .or_else(|| m.get("context_length"))
-            .or_else(|| m.get("n_ctx"))
-            .and_then(|c| c.as_u64())
-            .map(|c| c as usize)
-            .filter(|c| *c > 0);
-        if let Some(entry) = models.iter_mut().find(|e| e.id == id) {
-            if entry.context_length.is_none() {
-                entry.context_length = ctx;
-            }
-        }
-    }
-
-    let lms_url = format!("{}/api/v0/models", api_root(base_url));
-    if let Ok(lms_resp) = get(&lms_url).send().await {
+    if let Ok(lms_resp) = get(&format!("{root}/api/v0/models")).send().await {
         if let Ok(lms_body) = lms_resp.json::<Value>().await {
-            if let Some(data) = lms_body.get("data").and_then(|d| d.as_array()) {
-                for m in data {
-                    let id = m.get("id").and_then(|i| i.as_str()).unwrap_or("");
-                    if let Some(entry) = models.iter_mut().find(|e| e.id == id) {
-                        if entry.context_length.is_none() {
-                            entry.context_length = lm_studio_context(m);
-                        }
-                        entry.vision = entry.vision.or(vision(m));
-                    }
+            for m in lms_body["data"].as_array().into_iter().flatten() {
+                if let Some(entry) = models.iter_mut().find(|e| m["id"] == *e.id) {
+                    entry.context_length = entry.context_length.or(lm_studio_context(m));
+                    entry.vision = entry.vision.or(vision(m));
                 }
             }
         }
@@ -130,10 +124,6 @@ fn lm_studio_context(model: &Value) -> Option<usize> {
         .map(|n| n as usize)
 }
 
-fn body_data(body: &Value) -> Vec<Value> {
-    body.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default()
-}
-
 /// Returns the number of models.
 pub async fn test_connection(base_url: &str, api_key: &str) -> Result<usize, String> {
     let models = fetch_models(base_url, api_key).await?;
@@ -154,18 +144,55 @@ pub struct ReplyStats {
     pub tokens_per_sec: Option<f64>,
 }
 
+/// Tokens to pay for. Estimated if the server doesn't count them.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Usage {
+    pub input: i64,
+    /// Part of the input that the server still had from an earlier request.
+    pub cached: i64,
+    /// Reasoning included.
+    pub output: i64,
+}
+
+impl std::ops::AddAssign for Usage {
+    fn add_assign(&mut self, other: Self) {
+        self.input += other.input;
+        self.cached += other.cached;
+        self.output += other.output;
+    }
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
     /// JSON, as written by the model.
     pub arguments: String,
+    /// Anything else the server added, such as Google's signatures. It wants it back.
+    pub extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Reply {
     pub stats: ReplyStats,
+    pub usage: Usage,
     pub tool_calls: Vec<ToolCall>,
+    /// The reply as a message, for the next request to the same server.
+    pub message: Value,
+}
+
+/// Rough number of tokens in a list of messages.
+pub fn estimate_input(messages: &[Value]) -> i64 {
+    messages.iter().map(message_size).sum::<usize>() as i64 / 4
+}
+
+/// Characters in a message. An image counts as 4000, whatever its file size, because it
+/// costs about 1000 tokens.
+pub fn message_size(message: &Value) -> usize {
+    match &message["content"] {
+        Value::Array(parts) => parts.iter().map(|p| p["text"].as_str().map_or(4000, str::len)).sum(),
+        _ => message.to_string().len(),
+    }
 }
 
 /// Request fields that some servers reject and that a chat works without.
@@ -182,19 +209,24 @@ pub async fn chat_stream(
     tools: Option<&Value>,
     on_event: &mut (dyn FnMut(ChatEvent) + Send),
 ) -> Result<Reply, String> {
+    // OpenAI's newer models only take tools through its other interface.
+    let use_responses = tools.is_some() && on_host(base_url, "api.openai.com");
     let client = reqwest::Client::new();
-    let url = format!("{}/v1/chat/completions", api_root(base_url));
-
-    let mut payload = json!({
-        "model": model,
-        "messages": messages,
-        "temperature": temperature,
-        "stream": true,
-        "stream_options": { "include_usage": true },
-    });
-    if let Some(t) = tools {
-        payload["tools"] = t.clone();
-    }
+    let (url, mut payload) = if use_responses {
+        (endpoint(base_url, "responses"), responses::payload(model, messages, temperature, tools))
+    } else {
+        let mut payload = json!({
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+        });
+        if let Some(t) = tools {
+            payload["tools"] = t.clone();
+        }
+        (endpoint(base_url, "chat/completions"), payload)
+    };
 
     loop {
         let mut req = client.post(&url).json(&payload);
@@ -204,7 +236,11 @@ pub async fn chat_stream(
         let resp = req.send().await.map_err(|e| e.to_string())?;
         let status = resp.status();
         if status.is_success() {
-            return stream_sse(resp, on_event).await;
+            let mut reply = stream_sse(resp, use_responses, on_event).await?;
+            if reply.usage.input == 0 {
+                reply.usage.input = estimate_input(messages);
+            }
+            return Ok(reply);
         }
         let raw = resp.text().await.unwrap_or_default();
         if !(matches!(status.as_u16(), 400 | 422) && drop_rejected_params(&mut payload, &raw)) {
@@ -227,14 +263,87 @@ fn drop_rejected_params(payload: &mut Value, error: &str) -> bool {
     fields.len() < before
 }
 
+/// A reply being put together.
+#[derive(Default)]
+pub struct Draft {
+    pub text: String,
+    /// Some servers insist on getting the model's reasoning back along with its tool calls.
+    pub reasoning: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub usage: Option<Usage>,
+    pub tokens_per_sec: Option<f64>,
+    /// Only from OpenAI's Responses interface: what has to be sent back.
+    pub items: Vec<Value>,
+}
+
+impl Draft {
+    /// Take in one event of a chat completion.
+    fn add(&mut self, v: &Value) -> Result<Option<ChatEvent>, String> {
+        if v.get("error").is_some_and(|e| !e.is_null()) {
+            return Err(raw_body(v));
+        }
+        let usage = &v["usage"];
+        if let Some(output) = usage["completion_tokens"].as_i64() {
+            let cached = usage["prompt_tokens_details"]["cached_tokens"].as_i64().or(usage["prompt_cache_hit_tokens"].as_i64());
+            self.usage = Some(Usage { input: usage["prompt_tokens"].as_i64().unwrap_or(0), cached: cached.unwrap_or(0), output });
+        }
+        // LM Studio and llama.cpp can report the speed themselves.
+        let reported = v["stats"]["tokens_per_second"].as_f64().or(v["timings"]["predicted_per_second"].as_f64());
+        self.tokens_per_sec = reported.or(self.tokens_per_sec);
+
+        let delta = &v["choices"][0]["delta"];
+        let text = |field: &str| delta[field].as_str().filter(|t| !t.is_empty());
+        let calls = delta["tool_calls"].as_array().filter(|c| !c.is_empty());
+        for call in calls.into_iter().flatten() {
+            add_tool_call(&mut self.tool_calls, call);
+        }
+        if let Some(reasoning) = text("reasoning_content") {
+            self.reasoning.push_str(reasoning);
+        }
+        Ok(if let Some(t) = text("content") {
+            self.text.push_str(t);
+            Some(ChatEvent::Text(t.to_string()))
+        } else if text("reasoning_content").is_some() || text("reasoning").is_some() || calls.is_some() {
+            Some(ChatEvent::Thinking)
+        } else {
+            None
+        })
+    }
+
+    /// The reply as a message for the next request.
+    fn message(&self) -> Value {
+        let mut message = json!({ "role": "assistant", "content": self.text });
+        if !self.tool_calls.is_empty() {
+            message["tool_calls"] = self
+                .tool_calls
+                .iter()
+                .map(|c| {
+                    let mut call = c.extra.clone();
+                    call.insert("id".into(), c.id.clone().into());
+                    call.insert("type".into(), "function".into());
+                    call.insert("function".into(), json!({ "name": c.name, "arguments": c.arguments }));
+                    Value::Object(call)
+                })
+                .collect();
+        }
+        if !self.reasoning.is_empty() {
+            message["reasoning_content"] = self.reasoning.clone().into();
+        }
+        if !self.items.is_empty() {
+            message[responses::ITEMS] = self.items.clone().into();
+        }
+        message
+    }
+}
+
 async fn stream_sse(
     resp: reqwest::Response,
+    use_responses: bool,
     on_event: &mut (dyn FnMut(ChatEvent) + Send),
 ) -> Result<Reply, String> {
     let mut stream = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
-    let mut stats = ReplyStats::default();
-    let mut tool_calls = Vec::new();
+    let mut draft = Draft::default();
     let mut pieces = 0;
     let mut first = None;
     let mut last = Instant::now();
@@ -251,30 +360,8 @@ async fn stream_sse(
                 break 'reply;
             }
             let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
-            if v.get("error").is_some_and(|e| !e.is_null()) {
-                return Err(raw_body(&v));
-            }
-
-            if let Some(n) = v["usage"]["completion_tokens"].as_i64() {
-                stats.tokens = Some(n);
-            }
-            // LM Studio and llama.cpp can report the speed themselves.
-            let reported = v["stats"]["tokens_per_second"].as_f64().or(v["timings"]["predicted_per_second"].as_f64());
-            stats.tokens_per_sec = reported.or(stats.tokens_per_sec);
-
-            let delta = &v["choices"][0]["delta"];
-            let has_text = |field: &str| delta[field].as_str().is_some_and(|t| !t.is_empty());
-            let calls = delta["tool_calls"].as_array().filter(|c| !c.is_empty());
-            let event = if has_text("content") {
-                ChatEvent::Text(delta["content"].as_str().unwrap_or_default().to_string())
-            } else if has_text("reasoning_content") || has_text("reasoning") || calls.is_some() {
-                ChatEvent::Thinking
-            } else {
-                continue;
-            };
-            for call in calls.into_iter().flatten() {
-                add_tool_call(&mut tool_calls, call);
-            }
+            let event = if use_responses { responses::add(&mut draft, &v)? } else { draft.add(&v)? };
+            let Some(event) = event else { continue };
             pieces += 1;
             last = Instant::now();
             first.get_or_insert(last);
@@ -285,11 +372,14 @@ async fn stream_sse(
     let Some(first) = first else {
         return Err("the server sent an empty reply".into());
     };
-    if stats.tokens_per_sec.is_none() {
+    let tokens = draft.usage.map(|u| u.output);
+    let stats = ReplyStats {
+        tokens,
         // Without a token count, assume one token per piece, as most servers send.
-        stats.tokens_per_sec = speed(stats.tokens.unwrap_or(pieces), last - first);
-    }
-    Ok(Reply { stats, tool_calls })
+        tokens_per_sec: draft.tokens_per_sec.or_else(|| speed(tokens.unwrap_or(pieces), last - first)),
+    };
+    let usage = draft.usage.unwrap_or(Usage { output: pieces, ..Usage::default() });
+    Ok(Reply { stats, usage, message: draft.message(), tool_calls: draft.tool_calls })
 }
 
 /// Tool calls arrive in fragments: the id and name first, then the arguments a
@@ -308,6 +398,11 @@ fn add_tool_call(calls: &mut Vec<ToolCall>, part: &Value) {
     }
     let at = index.filter(|_| known).unwrap_or(calls.len() - 1);
     let call = &mut calls[at];
+    for (name, value) in part.as_object().into_iter().flatten() {
+        if !["index", "id", "type", "function"].contains(&name.as_str()) && !value.is_null() {
+            call.extra.insert(name.clone(), value.clone());
+        }
+    }
     call.name.push_str(part["function"]["name"].as_str().unwrap_or_default());
     match &part["function"]["arguments"] {
         Value::String(text) => call.arguments.push_str(text),
@@ -322,7 +417,7 @@ fn speed(tokens: i64, elapsed: Duration) -> Option<f64> {
     (tokens > 1 && elapsed >= Duration::from_millis(50)).then(|| (tokens - 1) as f64 / elapsed.as_secs_f64())
 }
 
-fn raw_body(v: &Value) -> String {
+pub fn raw_body(v: &Value) -> String {
     v.get("error")
         .and_then(|e| e.get("message").unwrap_or(e).as_str())
         .unwrap_or("unknown error")
@@ -334,11 +429,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn api_root_accepts_urls_with_and_without_v1() {
+    fn addresses_with_and_without_a_version() {
         for url in ["http://localhost:1234", "http://localhost:1234/", "http://localhost:1234/v1", " http://localhost:1234/v1/ "] {
-            assert_eq!(api_root(url), "http://localhost:1234");
+            assert_eq!(endpoint(url, "models"), "http://localhost:1234/v1/models");
         }
-        assert_eq!(api_root("https://openrouter.ai/api/v1"), "https://openrouter.ai/api");
+        for (url, expected) in [
+            ("https://openrouter.ai/api/v1", "https://openrouter.ai/api/v1/models"),
+            ("https://api.z.ai/api/paas/v4/", "https://api.z.ai/api/paas/v4/models"),
+            ("https://generativelanguage.googleapis.com/v1beta/openai", "https://generativelanguage.googleapis.com/v1beta/openai/models"),
+            ("https://api.deepseek.com", "https://api.deepseek.com/v1/models"),
+            ("https://v2.example.com/value", "https://v2.example.com/value/v1/models"),
+        ] {
+            assert_eq!(endpoint(url, "models"), expected);
+        }
+        assert!(on_host("https://api.openai.com/v1", "api.openai.com") && on_host(" api.openai.com:443/v1", "api.openai.com"));
+        assert!(!on_host("https://api.openai.com.example.org/v1", "api.openai.com") && !on_host("http://localhost/api.openai.com", "api.openai.com"));
     }
 
     #[test]
@@ -411,9 +516,12 @@ mod tests {
             delta("reasoning_content", "hmm"),
             emoji[..cut].to_vec(),
             emoji[cut..].to_vec(),
-            b"data: {\"choices\":[],\"usage\":{\"completion_tokens\":42}}\n\ndata: [DONE]\n\n".to_vec(),
+            b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":42,\"prompt_tokens_details\":{\"cached_tokens\":60}}}\n\ndata: [DONE]\n\n".to_vec(),
         ]);
-        let stats = result.unwrap().stats;
+        let reply = result.unwrap();
+        assert_eq!(reply.usage, Usage { input: 100, cached: 60, output: 42 });
+        assert_eq!(reply.message, json!({ "role": "assistant", "content": text, "reasoning_content": "hmm" }));
+        let stats = reply.stats;
         assert_eq!((text.as_str(), thinking), ("caf\u{e9} \u{1F600}", 1));
         assert_eq!(stats.tokens, Some(42));
         assert!(stats.tokens_per_sec.is_some_and(|s| s > 0.0));
@@ -433,6 +541,30 @@ mod tests {
         }
         let got: Vec<_> = calls.iter().map(|c| (c.id.as_str(), c.name.as_str(), c.arguments.as_str())).collect();
         assert_eq!(got, [("a", "crop_image", "{\"x\":1}"), ("b", "flip_image", "{}"), ("c", "invert_image", "{}")]);
+    }
+
+    #[test]
+    fn what_a_server_adds_is_sent_back() {
+        let signature = json!({ "google": { "thought_signature": "abc" } });
+        let mut draft = Draft::default();
+        let call = json!({ "index": 0, "id": "a", "type": "function", "function": { "name": "f", "arguments": "{}" }, "extra_content": signature });
+        assert!(matches!(draft.add(&json!({ "choices": [{ "delta": { "tool_calls": [call] } }] })), Ok(Some(ChatEvent::Thinking))));
+        let message = draft.message();
+        assert_eq!(message["tool_calls"][0]["extra_content"], signature);
+        assert_eq!(message["tool_calls"][0]["function"], json!({ "name": "f", "arguments": "{}" }));
+        assert!(message.get("reasoning_content").is_none() && message.get(responses::ITEMS).is_none());
+
+        // DeepSeek names the cached part differently.
+        draft.add(&json!({ "choices": [], "usage": { "prompt_tokens": 9, "completion_tokens": 1, "prompt_cache_hit_tokens": 4 } })).unwrap();
+        assert_eq!(draft.usage, Some(Usage { input: 9, cached: 4, output: 1 }));
+    }
+
+    #[test]
+    fn input_is_estimated_without_counting_image_files() {
+        let image = json!({ "role": "user", "content": [{ "type": "text", "text": "hi!!" }, { "type": "image_url", "image_url": { "url": "x".repeat(99_999) } }] });
+        assert_eq!(estimate_input(&[image]), 1001);
+        let reply = stream(vec![delta("content", "a"), delta("content", "b")]).0.unwrap();
+        assert_eq!(reply.usage, Usage { input: 0, cached: 0, output: 2 });
     }
 
     #[test]

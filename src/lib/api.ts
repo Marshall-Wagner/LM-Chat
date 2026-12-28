@@ -26,7 +26,11 @@ export interface ConversationRow {
   persona: string | null;
   /** Folder the agent may work in. */
   folder: string | null;
+  approval: ApprovalMode;
 }
+
+/** Which steps of an agent need approval: all of them, or only those not known to be safe. */
+export type ApprovalMode = 'ask' | 'auto';
 
 /** An assistant or agent made by the user. */
 export interface PersonaRow {
@@ -47,11 +51,14 @@ export interface ToolInfo {
 /** Something an agent may only do if the user agrees. */
 export interface Approval {
   id: number;
-  kind: 'command' | 'change';
+  /** `switch` lets the fallback model take over. */
+  kind: 'command' | 'change' | 'read' | 'switch';
   title: string;
   removed: string;
   /** The command, or the new lines. */
   added: string;
+  /** What to know before deciding. */
+  notes: string[];
 }
 
 export interface PlainMessage {
@@ -63,6 +70,8 @@ export interface PlainMessage {
   /** Replies only: length and speed, if known. */
   tokens?: number | null;
   tokens_per_sec?: number | null;
+  /** Estimate in US dollars, if the price was known. */
+  cost?: number | null;
 }
 
 export interface ModelInfo {
@@ -102,6 +111,41 @@ export const testConnection = (baseUrl: string, apiKey: string) =>
 
 export const fetchModels = (baseUrl: string, apiKey: string) =>
   invoke<ModelInfo[]>('fetch_models', { baseUrl, apiKey });
+
+// Prices
+
+/** US dollars per million tokens. */
+export interface Price {
+  input: number;
+  output: number;
+  /** For input the server still had from the request before. */
+  cached?: number | null;
+}
+
+/** With where the price is from: typed in by the user, a server at home (free), or the public list. */
+export type ModelPrice = Price & { source: 'own' | 'local' | 'list' };
+
+export interface PriceListInfo {
+  /** 0 if it was never downloaded. */
+  fetched_at: number;
+  models: number;
+}
+
+export const priceListInfo = () => invoke<PriceListInfo>('price_list_info');
+
+/** Downloads the current list from models.dev. */
+export const refreshPriceList = () => invoke<PriceListInfo>('refresh_price_list');
+
+/** null if the price is not known. */
+export const modelPrice = (providerId: number, model: string) =>
+  invoke<ModelPrice | null>('model_price', { providerId, model });
+
+/** null goes back to the price from the list. */
+export const setModelPrice = (providerId: number, model: string, price: Price | null) =>
+  invoke<void>('set_model_price', { providerId, model, price });
+
+/** Estimated spending this month, and in total. */
+export const spending = () => invoke<[number, number]>('spending');
 
 // Conversations
 
@@ -151,6 +195,8 @@ export const patchConversation = (
 
 /** Lets the user pick the folder an agent may work in. Resolves to null if they cancel. */
 export const chooseFolder = (id: number) => invoke<string | null>('choose_folder', { id });
+
+export const setApproval = (id: number, approval: ApprovalMode) => invoke<void>('set_approval', { id, approval });
 
 export const deleteConversation = (id: number) => invoke<void>('delete_conversation', { id });
 
@@ -206,7 +252,7 @@ export const stopReply = (conversationId: number) => invoke<void>('stop_reply', 
 
 export const stopAllReplies = () => invoke<void>('stop_all_replies');
 
-/** `all` also allows the other file changes in the same reply. */
+/** `all` also allows the other steps of this kind in the same reply. */
 export const answerApproval = (conversationId: number, id: number, answer: 'once' | 'all' | 'no') =>
   invoke<void>('answer_approval', { conversationId, id, answer });
 
@@ -228,6 +274,7 @@ export interface TranslationRow {
 export interface Translated {
   text: string;
   tokens_per_sec: number | null;
+  cost: number | null;
   /** The new history entry; null if the user stopped it. */
   saved: TranslationRow | null;
 }

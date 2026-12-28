@@ -16,6 +16,7 @@ import {
   translatorPrompt,
 } from '../lib/api';
 import { useModels } from '../lib/models';
+import { about } from '../lib/money';
 import { LANGUAGES, TRANSLATOR_PROMPT } from '../lib/translator';
 import Status from './Status';
 
@@ -41,7 +42,8 @@ export default function TranslateView({ hidden, providers, onToast }: Props) {
   const [history, setHistory] = useState<TranslationRow[]>([]);
   const [input, setInput] = useState('');
   const [output, setOutput] = useState('');
-  const [speed, setSpeed] = useState<number | null>(null);
+  /** Speed and cost of the last translation. */
+  const [stats, setStats] = useState('');
   const [run, setRun] = useState<{ since: number; thinking: boolean } | null>(null);
 
   const provider = providers.find((p) => p.id === settings.providerId) ?? providers[0];
@@ -79,7 +81,7 @@ export default function TranslateView({ hidden, providers, onToast }: Props) {
       setInput(output);
       setOutput(input);
     }
-    setSpeed(null);
+    setStats('');
   };
 
   const start = async () => {
@@ -88,12 +90,13 @@ export default function TranslateView({ hidden, providers, onToast }: Props) {
     if (!provider) return onToast('warn', 'Add a provider in Settings first.');
     if (!model) return onToast('warn', 'Pick a model first.');
     setOutput('');
-    setSpeed(null);
+    setStats('');
     setRun({ since: Date.now(), thinking: false });
     try {
       const done = await translate({ providerId: provider.id, model, prompt, from, to, text });
       setOutput(done.text);
-      setSpeed(done.tokens_per_sec);
+      const speed = done.tokens_per_sec === null ? '' : `${done.tokens_per_sec.toFixed(1)} tokens/s`;
+      setStats([speed, about(done.cost)].filter(Boolean).join(', '));
       const row = done.saved;
       if (row) setHistory((rows) => [row, ...rows]);
     } catch (e) {
@@ -109,7 +112,7 @@ export default function TranslateView({ hidden, providers, onToast }: Props) {
     save({ from: row.source_lang, to: row.target_lang });
     setInput(row.source);
     setOutput(row.result);
-    setSpeed(null);
+    setStats('');
   };
 
   const remove = async (id: number | null) => {
@@ -200,12 +203,12 @@ export default function TranslateView({ hidden, providers, onToast }: Props) {
             ) : (
               <button className="primary" onClick={start} disabled={!input.trim()}>Translate</button>
             )}
-            <button disabled={!!run || (!input && !output)} onClick={() => { setInput(''); setOutput(''); setSpeed(null); }}>Clear</button>
+            <button disabled={!!run || (!input && !output)} onClick={() => { setInput(''); setOutput(''); setStats(''); }}>Clear</button>
             <span className="translate-status" role="status">
               {run ? (
                 <Status label={shown ? 'Translating' : run.thinking || output ? 'Thinking' : 'Waiting for the server'} since={run.since} />
               ) : (
-                speed !== null && `${speed.toFixed(1)} tokens/s`
+                stats
               )}
             </span>
             <button disabled={!!run || !output} onClick={copy}>Copy translation</button>
