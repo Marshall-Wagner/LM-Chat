@@ -16,6 +16,5 @@ Thumbs.db
 *.db-wal
 *.db-shm
 
-# notes and working files
-.ai-code-buddy/
+# local review notes
 CODE_REVIEW.md
