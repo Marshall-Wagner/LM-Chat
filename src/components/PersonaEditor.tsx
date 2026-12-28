@@ -1,20 +1,29 @@
 import { useEffect, useState } from 'react';
-import { Mode, PersonaRow, ToolInfo, deletePersona, savePersona } from '../lib/api';
+import { PersonaRow, ToolInfo, deletePersona, savePersona } from '../lib/api';
+import { commandName } from '../lib/commands';
 
 interface Props {
-  mode: Mode;
+  kind: PersonaRow['kind'];
   /** null creates a new one */
   persona: PersonaRow | null;
   tools: ToolInfo[];
+  /** Whether another command has this name. */
+  isTaken: (name: string) => boolean;
   onSaved: (row: PersonaRow) => void;
   onDeleted: () => void;
   onClose: () => void;
   onToast: (kind: 'info' | 'ok' | 'warn' | 'err', text: string) => void;
 }
 
-/** Dialog for creating or changing an assistant or agent. */
-export default function PersonaEditor({ mode, persona, tools, onSaved, onDeleted, onClose, onToast }: Props) {
-  const noun = mode === 'agent' ? 'agent' : 'assistant';
+const TEXT = {
+  chat: { noun: 'assistant', prompt: 'System prompt', hint: 'How this assistant should behave', deleted: 'Chats that use it are kept.' },
+  agent: { noun: 'agent', prompt: 'System prompt', hint: 'What this agent does and how it should work', deleted: 'Tasks that use it are kept.' },
+  command: { noun: 'command', prompt: 'What the agent should do', hint: 'Look through my files and write a README for them.', deleted: '' },
+};
+
+/** Dialog for creating or changing an assistant, agent or slash command. */
+export default function PersonaEditor({ kind, persona, tools, isTaken, onSaved, onDeleted, onClose, onToast }: Props) {
+  const { noun, ...text } = TEXT[kind];
   const [name, setName] = useState(persona?.name ?? '');
   const [prompt, setPrompt] = useState(persona?.system_prompt ?? '');
   const [allowed, setAllowed] = useState<string[]>(
@@ -27,14 +36,19 @@ export default function PersonaEditor({ mode, persona, tools, onSaved, onDeleted
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
+  const finalName = kind === 'command' ? commandName(name) : name.trim();
   const save = async () => {
     const row = {
       id: persona?.id ?? null,
-      kind: mode,
-      name: name.trim(),
+      kind,
+      name: finalName,
       system_prompt: prompt.trim(),
-      tools: mode === 'agent' ? allowed : [],
+      tools: kind === 'agent' ? allowed : [],
     };
+    if (kind === 'command' && isTaken(finalName)) {
+      onToast('warn', `There is already a command /${finalName}. Choose another name.`);
+      return;
+    }
     try {
       const id = await savePersona(row);
       onToast('ok', `Saved "${row.name}".`);
@@ -45,7 +59,7 @@ export default function PersonaEditor({ mode, persona, tools, onSaved, onDeleted
   };
 
   const remove = async () => {
-    if (!persona || !confirm(`Delete "${persona.name}"? Chats that use it are kept.`)) return;
+    if (!persona || !confirm(`Delete "${persona.name}"? ${text.deleted}`.trim())) return;
     try {
       await deletePersona(persona.id);
       onDeleted();
@@ -77,15 +91,23 @@ export default function PersonaEditor({ mode, persona, tools, onSaved, onDeleted
           <input type="text" value={name} onChange={(e) => setName(e.target.value)} autoFocus />
         </label>
         <label className="field">
-          System prompt
+          {text.prompt}
           <textarea
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             rows={7}
-            placeholder={mode === 'agent' ? 'What this agent does and how it should work' : 'How this assistant should behave'}
+            placeholder={text.hint}
           />
         </label>
-        {mode === 'agent' && (
+        {kind === 'command' && (
+          <div className="field">
+            <span>
+              Type /{finalName || 'name'} in an agent task to use it. What you type after that is added at the end. In
+              Plan mode it changes nothing.
+            </span>
+          </div>
+        )}
+        {kind === 'agent' && (
           <div className="field">
             Image tools
             {toolGrid(tools.filter((t) => !t.needs_folder))}
@@ -101,7 +123,7 @@ export default function PersonaEditor({ mode, persona, tools, onSaved, onDeleted
           {persona && <button className="danger" onClick={remove}>Delete</button>}
           <span style={{ flex: 1 }} />
           <button onClick={onClose}>Cancel</button>
-          <button className="primary" onClick={save} disabled={!name.trim()}>Save</button>
+          <button className="primary" onClick={save} disabled={!finalName || (kind === 'command' && !prompt.trim())}>Save</button>
         </div>
       </div>
     </div>

@@ -27,15 +27,22 @@ export interface ConversationRow {
   /** Folder the agent may work in. */
   folder: string | null;
   approval: ApprovalMode;
+  stage: Stage;
+  /** Used for planning instead of the ones above; null until the user picks one. */
+  plan_provider_id: number | null;
+  plan_model: string | null;
 }
+
+/** Whether an agent only looks and writes a plan, or does things. */
+export type Stage = 'plan' | 'act';
 
 /** Which steps of an agent need approval: all of them, or only those not known to be safe. */
 export type ApprovalMode = 'ask' | 'auto';
 
-/** An assistant or agent made by the user. */
+/** An assistant, agent or slash command made by the user. */
 export interface PersonaRow {
   id: number;
-  kind: Mode;
+  kind: Mode | 'command';
   name: string;
   system_prompt: string;
   tools: string[];
@@ -72,6 +79,8 @@ export interface PlainMessage {
   tokens_per_sec?: number | null;
   /** Estimate in US dollars, if the price was known. */
   cost?: number | null;
+  /** Set if it is an agent's plan. */
+  stage?: 'plan' | null;
 }
 
 export interface ModelInfo {
@@ -198,6 +207,12 @@ export const chooseFolder = (id: number) => invoke<string | null>('choose_folder
 
 export const setApproval = (id: number, approval: ApprovalMode) => invoke<void>('set_approval', { id, approval });
 
+export const setStage = (id: number, stage: Stage) => invoke<void>('set_stage', { id, stage });
+
+/** The model an agent plans with. It acts with the usual one. */
+export const setPlanModel = (id: number, providerId: number, model: string) =>
+  invoke<void>('set_plan_model', { id, providerId, model });
+
 export const deleteConversation = (id: number) => invoke<void>('delete_conversation', { id });
 
 // Assistants and agents
@@ -241,6 +256,10 @@ export interface ChatRequestPayload {
   /** Agents only: names of the tools it may use. */
   tools?: string[];
   contextSize?: number;
+  /** Agents only: `look` changes nothing, like `plan`, but without making a plan. */
+  stage?: Stage | 'look';
+  /** What to store as the user's message, if it was a command such as /review. */
+  typed?: string;
 }
 
 export const chatSend = (req: ChatRequestPayload) => invoke<void>('chat_send', { req });

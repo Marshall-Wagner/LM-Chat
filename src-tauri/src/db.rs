@@ -36,6 +36,11 @@ pub struct ConversationRow {
     pub folder: Option<String>,
     /// Which steps of an agent need the user's approval: ask (all of them) | auto (not the safe ones)
     pub approval: String,
+    /// What an agent does with the next message: act | plan
+    pub stage: String,
+    /// Used for planning instead of the ones above. None until the user picks one.
+    pub plan_provider_id: Option<i64>,
+    pub plan_model: Option<String>,
 }
 
 /// An assistant or agent made by the user.
@@ -62,6 +67,8 @@ pub struct MessageRow {
     pub tokens_per_sec: Option<f64>,
     /// Estimated cost in US dollars, if the price was known.
     pub cost: Option<f64>,
+    /// "plan" if it is an agent's plan.
+    pub stage: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,6 +171,10 @@ impl Db {
             ("conversations", "persona", "TEXT"),
             ("conversations", "folder", "TEXT"),
             ("conversations", "approval", "TEXT NOT NULL DEFAULT 'ask'"),
+            ("conversations", "stage", "TEXT NOT NULL DEFAULT 'act'"),
+            ("conversations", "plan_provider_id", "INTEGER"),
+            ("conversations", "plan_model", "TEXT"),
+            ("messages", "stage", "TEXT"),
         ] {
             let exists: bool = conn
                 .query_row(
@@ -300,7 +311,7 @@ impl Db {
     // Conversations
 
     pub fn list_conversations(&self) -> Result<Vec<ConversationRow>, String> {
-        let mut stmt = self.conn.prepare("SELECT id, title, system_prompt_enc, provider_id, model, temperature, created_at, kind, persona, folder, approval FROM conversations ORDER BY created_at DESC").map_err(|e| e.to_string())?;
+        let mut stmt = self.conn.prepare("SELECT id, title, system_prompt_enc, provider_id, model, temperature, created_at, kind, persona, folder, approval, stage, plan_provider_id, plan_model FROM conversations ORDER BY created_at DESC").map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(ConversationRow {
@@ -315,6 +326,9 @@ impl Db {
                     persona: r.get(8)?,
                     folder: r.get(9)?,
                     approval: r.get(10)?,
+                    stage: r.get(11)?,
+                    plan_provider_id: r.get(12)?,
+                    plan_model: r.get(13)?,
                 })
             })
             .map_err(|e| e.to_string())?
@@ -402,6 +416,18 @@ impl Db {
         Ok(())
     }
 
+    pub fn set_stage(&self, id: i64, stage: &str) -> Result<(), String> {
+        self.conn.execute("UPDATE conversations SET stage=?1 WHERE id=?2", params![stage, id]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_plan_model(&self, id: i64, provider_id: i64, model: &str) -> Result<(), String> {
+        self.conn
+            .execute("UPDATE conversations SET plan_provider_id=?1, plan_model=?2 WHERE id=?3", params![provider_id, model, id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn delete_conversation(&self, id: i64) -> Result<(), String> {
         self.conn.execute("DELETE FROM messages WHERE conversation_id=?1", params![id]).map_err(|e| e.to_string())?;
         self.conn.execute("DELETE FROM conversations WHERE id=?1", params![id]).map_err(|e| e.to_string())?;
@@ -452,7 +478,7 @@ impl Db {
     // Messages
 
     pub fn list_messages(&self, conversation_id: i64) -> Result<Vec<MessageRow>, String> {
-        let mut stmt = self.conn.prepare("SELECT id, conversation_id, role, content_enc, created_at, tokens, tokens_per_sec, cost FROM messages WHERE conversation_id=?1 ORDER BY id").map_err(|e| e.to_string())?;
+        let mut stmt = self.conn.prepare("SELECT id, conversation_id, role, content_enc, created_at, tokens, tokens_per_sec, cost, stage FROM messages WHERE conversation_id=?1 ORDER BY id").map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![conversation_id], |r| {
                 Ok(MessageRow {
@@ -464,6 +490,7 @@ impl Db {
                     tokens: r.get(5)?,
                     tokens_per_sec: r.get(6)?,
                     cost: r.get(7)?,
+                    stage: r.get(8)?,
                 })
             })
             .map_err(|e| e.to_string())?
@@ -491,12 +518,13 @@ impl Db {
         tokens: Option<i64>,
         tokens_per_sec: Option<f64>,
         cost: Option<f64>,
+        stage: Option<&str>,
     ) -> Result<(), String> {
         self.conn
             .execute(
-                "INSERT INTO messages (conversation_id, role, content_enc, created_at, tokens, tokens_per_sec, cost) \
-                 SELECT ?1, 'assistant', ?2, ?3, ?4, ?5, ?6 WHERE EXISTS (SELECT 1 FROM conversations WHERE id=?1)",
-                params![conversation_id, content_enc, now_ms(), tokens, tokens_per_sec, cost],
+                "INSERT INTO messages (conversation_id, role, content_enc, created_at, tokens, tokens_per_sec, cost, stage) \
+                 SELECT ?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7 WHERE EXISTS (SELECT 1 FROM conversations WHERE id=?1)",
+                params![conversation_id, content_enc, now_ms(), tokens, tokens_per_sec, cost, stage],
             )
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -687,16 +715,21 @@ mod tests {
             )
             .unwrap();
         let db = tmp.open();
-        db.add_reply(1, "for a deleted conversation", None, None, None).unwrap();
+        db.add_reply(1, "for a deleted conversation", None, None, None, None).unwrap();
         assert_eq!(db.add_conversation("t", "", "agent"), Ok(1));
         db.set_folder(1, "C:\\work").unwrap();
-        db.add_reply(1, "new", Some(42), Some(12.5), Some(0.25)).unwrap();
+        db.add_reply(1, "new", Some(42), Some(12.5), Some(0.25), Some("plan")).unwrap();
         assert_eq!(db.list_conversations().unwrap()[0].approval, "ask");
         db.set_approval(1, "auto").unwrap();
+        assert_eq!((db.list_conversations().unwrap()[0].stage.as_str(), db.list_conversations().unwrap()[0].plan_model.as_deref()), ("act", None));
+        db.set_stage(1, "plan").unwrap();
+        db.set_plan_model(1, 7, "small").unwrap();
         let chat = &tmp.open().list_conversations().unwrap()[0];
+        assert_eq!((chat.stage.as_str(), chat.plan_provider_id, chat.plan_model.as_deref()), ("plan", Some(7), Some("small")));
         assert_eq!((chat.folder.as_deref(), chat.approval.as_str()), (Some("C:\\work"), "auto"));
         let rows = tmp.open().list_messages(1).unwrap(); // opening twice must work too
         let got: Vec<_> = rows.iter().map(|m| (m.content_enc.as_str(), m.tokens, m.tokens_per_sec, m.cost)).collect();
+        assert_eq!(rows.iter().map(|m| m.stage.as_deref()).collect::<Vec<_>>(), [None, Some("plan")]);
         assert_eq!(got, [("old", None, None, None), ("new", Some(42), Some(12.5), Some(0.25))]);
     }
 

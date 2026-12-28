@@ -19,6 +19,7 @@ import {
   listProviders,
   listTools,
   patchConversation,
+  setPlanModel,
   vault_status,
 } from './lib/api';
 import { AGENTS, ASSISTANTS, toPersona } from './lib/presets';
@@ -128,6 +129,12 @@ export default function App() {
   const create = async () => {
     try {
       const id = await addConversation(text.title, builtIn[0].systemPrompt, mode);
+      // Agents can use two models, so take over those of the newest task.
+      const { provider_id: providerId, model, plan_provider_id: planProvider, plan_model: planModel } = listed[0] ?? {};
+      if (mode === 'agent') {
+        await patchConversation(id, { providerId, model });
+        if (planProvider != null) await setPlanModel(id, planProvider, planModel ?? '');
+      }
       await refreshConversations();
       select(id);
     } catch (e) {
@@ -261,6 +268,7 @@ export default function App() {
                 onAnswer={answer}
                 providers={providers}
                 personas={[...builtIn, ...personas.filter((p) => p.kind === mode).map(toPersona)]}
+                commands={personas.filter((p) => p.kind === 'command')}
                 tools={tools}
                 refreshPersonas={refreshPersonas}
                 onChange={(patch) => setConversations((cs) => cs.map((c) => (c.id === active.id ? { ...c, ...patch } : c)))}

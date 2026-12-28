@@ -56,6 +56,8 @@ pub struct Check {
     pub reason: Option<String>,
     /// What the user should know before allowing it.
     pub warnings: Vec<String>,
+    /// Safe, but it creates a folder.
+    pub creates: bool,
     /// Files it names that don't exist. That is normal if it creates them, but if it
     /// fails they may be misspelled.
     pub not_found: Vec<String>,
@@ -65,7 +67,7 @@ pub struct Check {
 pub async fn check(command: &str, folder: &Folder) -> Result<Check, String> {
     let output = terminal::run_with(SCRIPT, folder.shown().as_ref(), Duration::from_secs(20), &[("LM_CHAT_COMMAND", command)]).await;
     let Some(report) = output.ok().and_then(|o| serde_json::from_str::<Report>(&o.text).ok()) else {
-        return Ok(Check { reason: Some("LM Chat could not check it.".into()), warnings: Vec::new(), not_found: Vec::new() });
+        return Ok(Check { reason: Some("LM Chat could not check it.".into()), warnings: Vec::new(), creates: false, not_found: Vec::new() });
     };
     let folder = folder.clone();
     tauri::async_runtime::spawn_blocking(move || judge(&report, &folder)).await.map_err(|e| e.to_string())?
@@ -91,7 +93,8 @@ fn judge(report: &Report, folder: &Folder) -> Result<Check, String> {
         .filter(|t| t.contains('.') && !t.contains(char::is_whitespace) && folder.find(t).is_ok_and(|path| !path.exists()))
         .cloned()
         .collect();
-    Ok(Check { reason, warnings, not_found })
+    let creates = report.commands.iter().any(|c| ["mkdir", "new-item"].contains(&c.target.to_lowercase().as_str()));
+    Ok(Check { reason, warnings, creates, not_found })
 }
 
 // Mistakes

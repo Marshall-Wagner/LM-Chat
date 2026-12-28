@@ -8,8 +8,10 @@ A desktop chat app for LM Studio, Ollama, OpenAI, Z.ai, DeepSeek, OpenRouter and
 - Streaming replies with their speed, adjustable temperature, and image attachments for models that can see
 - Assistants: built-in ones, or your own with a name and system prompt
 - Translate: text from one language to another, with a history you can open on the right and a system prompt you can change
-- Agents: a built-in image editor, or your own with a system prompt and a choice of tools. They can crop, resize, cover, blur, box, label and recolor a pasted screenshot. Editing happens on your computer
+- Agents: a built-in image editor and coder, or your own with a system prompt and a choice of tools. They can crop, resize, cover, blur, box, label and recolor a pasted screenshot. Editing happens on your computer
 - Agents can also read, search and change files and run PowerShell commands, if you tick those tools. They work in a folder you choose, and you approve every step. A command can reach files outside the folder, so read it before you allow it
+- Plan and Act: an agent first writes a plan without changing anything, then carries it out. Each mode can use its own provider and model (see below)
+- Slash commands such as `/review`, and your own (see below)
 - Per task you can let safe steps run without asking (see below)
 - Commands are checked before they run: programs that don't exist, `$PATH` instead of `$env:PATH`, variables that are never set, and misspelled names are sent back to the agent with a suggestion
 - An agent that keeps repeating a step with the same result is warned, then stopped. A fallback model of your choice can take over instead, once per message
@@ -17,7 +19,28 @@ A desktop chat app for LM Studio, Ollama, OpenAI, Z.ai, DeepSeek, OpenRouter and
 - A Stop button that keeps what is there so far
 - Older messages are dropped automatically when a chat outgrows the model's context window
 - Optional fallback: if a provider fails, try your others that have the same model, in the order you choose
-- Optional passphrase encryption for chats, translations, system prompts and API keys (AES-256-GCM, Argon2id)
+- Optional passphrase encryption for chats, translations, system prompts, your commands and API keys (AES-256-GCM, Argon2id)
+
+## Plan and Act
+
+Agents that work with files have a switch between Plan and Act. Each remembers the provider and model you pick while it is on, so a small model at home can do one and a large online one the other. Until you pick a model for Plan, both use the same one.
+
+In Plan mode LM Chat only offers the model tools for listing, reading and searching files, and refuses every command that is not known to just look. Click "Carry out this plan" to switch to Act and start. The other model then gets the chat, including the plan.
+
+## Slash commands
+
+Type `/` in an agent task to see them. What you type after the name is passed on.
+
+| Command | What it does |
+| --- | --- |
+| `/review` | Looks for bugs in uncommitted changes, or in what you name. Changes nothing |
+| `/explain` | Explains the project, or what you name. Changes nothing |
+| `/fix` | Fixes what you describe, or what was found earlier in the chat |
+| `/test` | Runs the tests and fixes what fails |
+| `/plan` | Switches to Plan and makes a plan |
+| `/act` | Switches to Act and carries out the plan |
+
+"+ New command" in the list adds your own.
 
 ## Safe steps
 
@@ -53,7 +76,7 @@ The Windows installer is produced under `src-tauri/target/release/bundle/`.
 
 ## Configuration
 
-Servers, fallback, prices and encryption are set up in the Settings screen. Data is stored in a local SQLite database, in plaintext unless you turn on encryption. Server addresses, chat titles, assistant names, agents' folder paths, prices and costs are never encrypted.
+Servers, fallback, prices and encryption are set up in the Settings screen. Data is stored in a local SQLite database, in plaintext unless you turn on encryption. Server addresses, model names, chat titles, names of assistants and commands, agents' folder paths, prices and costs are never encrypted.
 
 ## License
 

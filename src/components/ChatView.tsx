@@ -1,12 +1,15 @@
-import { Fragment, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Approval,
   ApprovalMode,
   ConversationRow,
   Mode,
+  ModelInfo,
   ModelPrice,
+  PersonaRow,
   PlainMessage,
   ProviderRow,
+  Stage,
   ToolInfo,
   agentSend,
   chatSend,
@@ -18,15 +21,19 @@ import {
   saveImage,
   setApproval,
   setContextOverride,
+  setPlanModel,
   setSetting,
+  setStage,
   stopReply,
   trimMessages,
 } from '../lib/api';
+import { Command, commandsFor, isBuiltIn, parseCommand, typedName } from '../lib/commands';
 import { useModels } from '../lib/models';
 import { about, dollars } from '../lib/money';
 import { Persona, toPersona } from '../lib/presets';
 import { Run } from '../lib/runs';
 import ApprovalCard from './ApprovalCard';
+import CommandMenu from './CommandMenu';
 import PersonaEditor from './PersonaEditor';
 import Status from './Status';
 import {
@@ -36,7 +43,12 @@ import {
 } from '../lib/defaults';
 
 /** The parts of a conversation that can be changed here. */
-type Settings = Partial<Pick<ConversationRow, 'provider_id' | 'model' | 'temperature' | 'system_prompt' | 'persona' | 'folder' | 'approval'>>;
+type Settings = Partial<
+  Pick<
+    ConversationRow,
+    'provider_id' | 'model' | 'temperature' | 'system_prompt' | 'persona' | 'folder' | 'approval' | 'stage' | 'plan_provider_id' | 'plan_model'
+  >
+>;
 
 interface Props {
   mode: Mode;
@@ -50,6 +62,8 @@ interface Props {
   providers: ProviderRow[];
   /** Built-in ones first, then the user's own. */
   personas: Persona[];
+  /** The user's own slash commands. */
+  commands: PersonaRow[];
   tools: ToolInfo[];
   refreshPersonas: () => Promise<void>;
   onChange: (patch: Settings) => void;
@@ -60,8 +74,13 @@ interface Props {
 
 const RESERVE_FOR_REPLY = 1024;
 
+const STAGES: { id: Stage; label: string; hint: string }[] = [
+  { id: 'plan', label: 'Plan', hint: 'Only looks at your files and writes a plan. Nothing is changed.' },
+  { id: 'act', label: 'Act', hint: 'Does things: changes files and runs commands.' },
+];
+
 export default function ChatView({
-  mode, conversation, messages: saved, run, onLoad, onStart, onAnswer, providers, personas, tools, refreshPersonas,
+  mode, conversation, messages: saved, run, onLoad, onStart, onAnswer, providers, personas, commands: ownCommands, tools, refreshPersonas,
   onChange, onPrices, onToast,
 }: Props) {
   const sending = !!run;
@@ -79,20 +98,33 @@ export default function ChatView({
   );
   const [input, setInput] = useState('');
 
-  const [model, setModel] = useState<string>(conversation.model ?? '');
-  const [providerId, setProviderId] = useState<number>(() => {
-    // The chat's provider may have been deleted since it was last used.
-    const saved = providers.find((p) => p.id === conversation.provider_id);
-    return (saved ?? providers[0])?.id ?? -1;
-  });
-  const models = useModels(providers.find((p) => p.id === providerId), onToast);
   const [temperature, setTemperature] = useState(conversation.temperature ?? DEFAULT_TEMPERATURE);
   const systemPrompt = conversation.system_prompt;
   // A deleted assistant leaves its id behind; the chat keeps its prompt.
   const persona = personas.find((p) => p.id === conversation.persona) ?? personas[0];
   const allowedTools = persona.tools ?? tools.filter((t) => !t.needs_folder).map((t) => t.name);
   const usesFolder = mode === 'agent' && tools.some((t) => t.needs_folder && allowedTools.includes(t.name));
-  const [editor, setEditor] = useState<{ persona: Persona | null } | null>(null);
+  const [editor, setEditor] = useState<{ kind: PersonaRow['kind']; row: PersonaRow | null } | null>(null);
+
+  // Agents that work with files plan and act, each with a model of its own.
+  const stage: Stage = usesFolder ? conversation.stage : 'act';
+  const provided = (id: number | null) => providers.find((p) => p.id === id); // it may have been deleted
+  const act = { provider: provided(conversation.provider_id) ?? providers[0], model: conversation.model ?? '' };
+  const planProvider = provided(conversation.plan_provider_id);
+  // Until the user picks a model for planning, both use the same one.
+  const plan = planProvider ? { provider: planProvider, model: conversation.plan_model ?? '' } : act;
+  const twoProviders = usesFolder && plan.provider !== act.provider;
+  const actModels = useModels(act.provider, onToast);
+  const planModels = useModels(twoProviders ? plan.provider : undefined, onToast);
+  const choice = (s: Stage) => {
+    const { provider, model: wanted } = s === 'plan' ? plan : act;
+    const offered = s === 'plan' && twoProviders ? planModels : actModels;
+    // The saved model may not be offered any more.
+    const info = offered.find((m) => m.id === wanted) ?? offered[0];
+    return { provider, offered, info, model: info?.id ?? wanted };
+  };
+  const { provider, offered: models, info: modelInfo, model } = choice(stage);
+  const providerId = provider?.id ?? -1;
 
   // Data URLs, appended to the message text as markdown images.
   const [attachments, setAttachments] = useState<string[]>([]);
@@ -145,16 +177,26 @@ export default function ChatView({
     save({ temperature: t });
   };
 
+  const savePlan = (plan_provider_id: number, plan_model: string) => {
+    onChange({ plan_provider_id, plan_model });
+    setPlanModel(conversation.id, plan_provider_id, plan_model).catch((e) => onToast('err', String(e)));
+  };
+
   const changeProvider = (id: number) => {
     if (locked) return;
-    setProviderId(id);
-    save({ provider_id: id });
+    if (stage === 'plan') savePlan(id, model);
+    else save({ provider_id: id });
   };
 
   const changeModel = (m: string) => {
     if (locked) return;
-    setModel(m);
-    save({ model: m });
+    if (stage === 'plan') savePlan(providerId, m);
+    else save({ model: m });
+  };
+
+  const changeStage = async (next: Stage) => {
+    await setStage(conversation.id, next);
+    onChange({ stage: next });
   };
 
   const pickFolder = () =>
@@ -182,31 +224,23 @@ export default function ChatView({
   // Load history and models
   useEffect(() => onLoad(conversation.id), [conversation.id, onLoad]);
 
-  // The saved model may not be offered any more.
-  useEffect(() => {
-    if (models.length > 0 && !models.some((m) => m.id === model)) setModel(models[0].id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [models]);
-
   // A manual context size wins over detection
   const [ctxOverridden, setCtxOverridden] = useState(false);
   const [ctxRev, setCtxRev] = useState(0); // bump to detect again
   useEffect(() => {
     if (!model) return;
-    const meta = models.find((m) => m.id === model)?.context_length ?? null;
-    getSetting(`ctx_override:${model}`)
-      .then((v) => {
-        const n = v ? parseInt(v, 10) : 0;
-        if (n > 0) {
-          setCtxOverridden(true);
-          setCtxSize(n);
-          return null;
-        }
-        setCtxOverridden(false);
-        return detectContextSize(model, meta).then(setCtxSize);
+    let cancelled = false;
+    contextOf(model, modelInfo)
+      .then(({ size, own }) => {
+        if (cancelled) return;
+        setCtxOverridden(own);
+        setCtxSize(size);
       })
-      .catch(() => setCtxSize(8192));
-  }, [model, models, ctxRev]);
+      .catch(() => !cancelled && setCtxSize(DEFAULT_CONTEXT));
+    return () => {
+      cancelled = true;
+    };
+  }, [model, modelInfo, ctxRev]);
 
   const editCtxSize = async () => {
     const cur = window.prompt(
@@ -250,38 +284,37 @@ export default function ChatView({
   const pct = ctxSize > 0 ? Math.min(100, Math.round((usedTokens / ctxSize) * 100)) : 0;
   const meterClass = pct >= 95 ? 'over' : pct >= 80 ? 'warn' : '';
 
-  const send = useCallback(async () => {
-    const text = input.trim();
-    if ((!text && attachments.length === 0) || sending) return;
-    if (providerId < 0) {
+  /**
+   * Sends a message and starts the reply. With `typed`, that is what the chat shows and
+   * keeps, while the model gets `text`. Returns false if something is missing.
+   */
+  const send = (text: string, { typed, to = stage, look = false, images = [] }: { typed?: string; to?: Stage; look?: boolean; images?: string[] } = {}) => {
+    if (sending) return false;
+    const { provider, model, info } = choice(to);
+    if (!provider) {
       onToast('warn', 'Add a provider in Settings first.');
-      return;
+      return false;
     }
     if (!model) {
       onToast('warn', 'Pick a model first.');
-      return;
+      return false;
     }
 
-    const seeImages = models.find((m) => m.id === model)?.vision !== false;
-    if (attachments.length > 0 && !seeImages) {
+    const seeImages = info?.vision !== false;
+    if (images.length > 0 && !seeImages) {
       onToast('warn', `${model} can't see images. ${mode === 'agent' ? 'It can still edit them, but only from your description.' : 'Pick a vision model to ask about this one.'}`);
     }
-
-    if (mode === 'agent' && attachments.length > 1) {
+    if (mode === 'agent' && images.length > 1) {
       onToast('warn', 'Agents edit one image at a time. This one works on the last image you attached.');
     }
 
-    let content = text;
-    if (attachments.length > 0) {
-      const imgs = attachments.map((a, i) => `![image ${i + 1}](${a})`).join('\n');
-      content = content ? `${content}\n\n${imgs}` : imgs;
-    }
-
-    setInput('');
-    setAttachments([]);
-    await onStart(conversation.id, content, messages.length, async () => {
+    const withImages = (words: string) => [words, images.map((a, i) => `![image ${i + 1}](${a})`).join('\n')].filter(Boolean).join('\n\n');
+    const shown = withImages(typed ?? text);
+    onStart(conversation.id, shown, messages.length, async () => {
+      if (to !== stage) await changeStage(to);
+      const { size } = await contextOf(model, info).catch(() => ({ size: DEFAULT_CONTEXT }));
       // An agent also needs room for what it reads.
-      const budget = Math.max(512, mode === 'agent' ? Math.floor(ctxSize / 2) : ctxSize - RESERVE_FOR_REPLY);
+      const budget = Math.max(512, mode === 'agent' ? Math.floor(size / 2) : size - RESERVE_FOR_REPLY);
       let history: [string, string][] = messages.map((m) => [m.role, m.content]);
       try {
         const keep = await trimMessages(history.map((h) => countable(h[1])), budget, RESERVE_FOR_REPLY);
@@ -293,26 +326,90 @@ export default function ChatView({
         /* trimming is best-effort */
       }
 
-      history.push(['user', content]);
+      history.push(['user', withImages(text)]);
 
       const request = {
-        providerId,
+        providerId: provider.id,
         model,
         conversationId: conversation.id,
         systemPrompt,
         temperature,
         messages: history, // last entry is the new user message; the backend saves it
         seeImages,
-        contextSize: ctxSize,
+        contextSize: size,
       };
-      await (mode === 'agent' ? agentSend({ ...request, tools: allowedTools }) : chatSend(request));
+      await (mode === 'agent'
+        ? agentSend({ ...request, tools: allowedTools, stage: look ? 'look' : to, typed: typed === undefined ? undefined : shown })
+        : chatSend(request));
     });
-  }, [input, attachments, sending, providerId, model, conversation.id, systemPrompt, temperature, messages, ctxSize, mode, models, allowedTools, onStart, onToast]);
+    return true;
+  };
+
+  // Slash commands
+  const commands = mode === 'agent' ? commandsFor(ownCommands, usesFolder) : [];
+  const [picked, setPicked] = useState(0);
+  const [menuClosed, setMenuClosed] = useState(false);
+  const started = mode === 'agent' && !menuClosed ? typedName(input) : undefined;
+  const matching = started === undefined ? [] : commands.filter((c) => c.name.startsWith(started)).sort((a, b) => Number(b.name === started) - Number(a.name === started));
+
+  const type = (text: string) => {
+    setInput(text);
+    setPicked(0);
+    if (!text.startsWith('/')) setMenuClosed(false);
+  };
+
+  const complete = (command: Command) => {
+    type(`/${command.name} `);
+    inputRef.current?.focus();
+  };
+
+  /** Sends what is in the message box. */
+  const submit = () => {
+    const text = input.trim();
+    if (!text && attachments.length === 0) return;
+    const called = mode === 'agent' ? parseCommand(input) : null;
+    let ok: boolean;
+    if (called) {
+      const command = commands.find((c) => c.name === called.name);
+      if (!command) {
+        onToast('warn', isBuiltIn(called.name) ? `/${called.name} needs an agent that works with files, such as Coder.` : `There is no command /${called.name}. Type / to see all of them.`);
+        return;
+      }
+      if (!command.row && !conversation.folder) {
+        onToast('warn', 'Choose a folder first.');
+        return;
+      }
+      ok = send(command.prompt(called.rest), { typed: text, to: command.stage, look: command.look, images: attachments });
+    } else {
+      ok = send(text, { images: attachments });
+    }
+    if (!ok) return;
+    type('');
+    setAttachments([]);
+  };
 
   const onKey = (e: React.KeyboardEvent) => {
+    if (started !== undefined && e.key === 'Escape') {
+      setMenuClosed(true);
+      return;
+    }
+    if (matching.length > 0) {
+      const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+      if (step) {
+        e.preventDefault();
+        setPicked((picked + step + matching.length) % matching.length);
+        return;
+      }
+      // The first Enter picks, so there is a chance to say more. The second one sends.
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && matching[picked].name !== started)) {
+        e.preventDefault();
+        complete(matching[picked]);
+        return;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      send();
+      submit();
     }
   };
 
@@ -356,11 +453,29 @@ export default function ChatView({
   return (
     <>
       <div className="chat-header">
+        {usesFolder && (
+          <div className="stage-switch" role="group" aria-label="Mode">
+            {STAGES.map(({ id, label, hint }) => (
+              <button
+                key={id}
+                className={stage === id ? 'active' : ''}
+                aria-pressed={stage === id}
+                disabled={sending}
+                onClick={() => changeStage(id).catch((e) => onToast('err', String(e)))}
+                title={`${hint} Uses ${choice(id).model || 'no model yet'}${choice(id).provider ? ` from ${choice(id).provider.name}` : ''}. Plan and Act each remember the provider and model you pick.`}
+              >
+                {label}
+                <span>{choice(id).model || 'no model'}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
         <select
           value={providerId}
           onChange={(e) => changeProvider(Number(e.target.value))}
           disabled={locked}
-          title={locked ? 'Locked. Click Unlock to change.' : 'Provider'}
+          title={locked ? 'Locked. Click Unlock to change.' : usesFolder ? `Provider for ${stage === 'plan' ? 'planning' : 'acting'}` : 'Provider'}
         >
           {providers.length === 0 && <option value={-1}>No providers yet</option>}
           {providers.map((p) => (
@@ -372,7 +487,7 @@ export default function ChatView({
           value={model}
           onChange={(e) => changeModel(e.target.value)}
           disabled={locked || models.length === 0}
-          title={locked ? 'Locked. Click Unlock to change.' : 'Model'}
+          title={locked ? 'Locked. Click Unlock to change.' : usesFolder ? `Model for ${stage === 'plan' ? 'planning' : 'acting'}` : 'Model'}
         >
           {models.length === 0 && <option value="">No models loaded</option>}
           {models.map((m) => (
@@ -393,9 +508,9 @@ export default function ChatView({
             </span>
           ))}
           {persona.row && (
-            <button className="small" disabled={locked} onClick={() => setEditor({ persona })}>Edit</button>
+            <button className="small" disabled={locked} onClick={() => setEditor({ kind: mode, row: persona.row ?? null })}>Edit</button>
           )}
-          <button className="small" disabled={locked} onClick={() => setEditor({ persona: null })}>
+          <button className="small" disabled={locked} onClick={() => setEditor({ kind: mode, row: null })}>
             {mode === 'agent' ? '+ New agent' : '+ New assistant'}
           </button>
         </div>
@@ -493,15 +608,24 @@ export default function ChatView({
       <div className="messages" ref={scrollRef}>
         {messages.length === 0 && (
           <div className="empty-state">
-            <div>{mode === 'agent' ? usesFolder ? 'Say what you want done.' : 'Paste a screenshot (Ctrl+V) or click Attach, then say what to change.' : 'Start the conversation.'}</div>
+            <div>{mode === 'agent' ? usesFolder ? stage === 'plan' ? 'Say what you want done. You get a plan first, and nothing is changed.' : 'Say what you want done, or type / to see the commands.' : 'Paste a screenshot (Ctrl+V) or click Attach, then say what to change.' : 'Start the conversation.'}</div>
           </div>
         )}
-        {messages.map((m) => (
+        {messages.map((m, i) => (
           <div key={m.id} className={`msg ${m.role}`}>
-            <div className="role-label">{m.role === 'user' ? 'You' : 'Assistant'}</div>
+            <div className="role-label">{m.role === 'user' ? 'You' : m.stage === 'plan' ? 'Plan' : 'Assistant'}</div>
             <div className="msg-text">{renderContent(m.content, m.role === 'assistant')}</div>
             {m.role === 'assistant' && (
               <div className="msg-footer">
+                {m.stage === 'plan' && usesFolder && !sending && i === messages.length - 1 && (
+                  <button
+                    className="small primary"
+                    title={`Switches to Act and starts, with ${choice('act').model || 'the model you pick there'}`}
+                    onClick={() => send('Carry out this plan.', { to: 'act' })}
+                  >
+                    Carry out this plan
+                  </button>
+                )}
                 <button
                   className="small"
                   title="Quote this reply, or only the part you have selected"
@@ -561,6 +685,15 @@ export default function ChatView({
       )}
 
       <div className="composer">
+        {started !== undefined && (
+          <CommandMenu
+            commands={matching}
+            selected={picked}
+            note={usesFolder ? '' : 'The built-in commands need an agent that works with files, such as Coder.'}
+            onPick={complete}
+            onEdit={(row) => setEditor({ kind: 'command', row })}
+          />
+        )}
         <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={(e) => {
           pickFiles(e.target.files);
           e.target.value = ''; // so the same file can be picked again
@@ -569,7 +702,7 @@ export default function ChatView({
         <textarea
           ref={inputRef}
           value={input}
-          onChange={(e) => setInput(e.target.value)}
+          onChange={(e) => type(e.target.value)}
           onKeyDown={onKey}
           onPaste={(e) => {
             // Word and Excel add a picture of the copied text; paste the text then.
@@ -577,7 +710,7 @@ export default function ChatView({
             e.preventDefault();
             pickFiles(e.clipboardData.files);
           }}
-          placeholder="Message… (Enter to send, Shift+Enter for newline)"
+          placeholder={mode === 'agent' ? 'Message… (Enter to send, Shift+Enter for newline, / for commands)' : 'Message… (Enter to send, Shift+Enter for newline)'}
           rows={1}
         />
         {sending ? (
@@ -585,23 +718,25 @@ export default function ChatView({
             Stop
           </button>
         ) : (
-          <button className="primary" onClick={send} disabled={!input.trim() && attachments.length === 0}>Send</button>
+          <button className="primary" onClick={submit} disabled={!input.trim() && attachments.length === 0}>Send</button>
         )}
       </div>
 
       {editor && (
         <PersonaEditor
-          mode={mode}
-          persona={editor.persona?.row ?? null}
+          kind={editor.kind}
+          persona={editor.row}
           tools={tools}
+          isTaken={(name) => isBuiltIn(name) || ownCommands.some((c) => c.name === name && c.id !== editor.row?.id)}
           onSaved={async (row) => {
             setEditor(null);
             await refreshPersonas();
-            applyPersona(toPersona(row));
+            if (row.kind === 'command') type(`/${row.name} `);
+            else applyPersona(toPersona(row));
           }}
           onDeleted={async () => {
             setEditor(null);
-            applyPersona(personas[0]);
+            if (editor.kind !== 'command') applyPersona(personas[0]);
             await refreshPersonas();
           }}
           onClose={() => setEditor(null)}
@@ -657,6 +792,12 @@ const countable = (content: string) => content.replace(IMAGES, ' '.repeat(4000))
 
 function fmt(n: number) {
   return n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
+}
+
+/** Size of a model's context window in tokens, and whether the user typed it in. */
+async function contextOf(model: string, info?: ModelInfo) {
+  const own = parseInt((await getSetting(`ctx_override:${model}`)) || '0', 10);
+  return own > 0 ? { size: own, own: true } : { size: await detectContextSize(model, info?.context_length), own: false };
 }
 
 function readAsDataUrl(f: File): Promise<string> {

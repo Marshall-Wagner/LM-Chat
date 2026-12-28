@@ -318,6 +318,21 @@ fn set_approval(state: State<AppState>, id: i64, approval: String) -> Result<(),
     state.lock().unwrap().db.set_approval(id, &approval)
 }
 
+/// Whether an agent plans or acts on the next message.
+#[tauri::command]
+fn set_stage(state: State<AppState>, id: i64, stage: String) -> Result<(), String> {
+    if !["act", "plan"].contains(&stage.as_str()) {
+        return Err("unknown setting".into());
+    }
+    state.lock().unwrap().db.set_stage(id, &stage)
+}
+
+/// The model an agent plans with. It acts with the conversation's usual one.
+#[tauri::command]
+fn set_plan_model(state: State<AppState>, id: i64, provider_id: i64, model: String) -> Result<(), String> {
+    state.lock().unwrap().db.set_plan_model(id, provider_id, &model)
+}
+
 // Messages
 
 #[derive(serde::Serialize)]
@@ -330,6 +345,7 @@ struct PlainMessage {
     tokens: Option<i64>,
     tokens_per_sec: Option<f64>,
     cost: Option<f64>,
+    stage: Option<String>,
 }
 
 #[tauri::command]
@@ -347,6 +363,7 @@ fn list_messages(state: State<AppState>, conversation_id: i64) -> Result<Vec<Pla
             tokens: r.tokens,
             tokens_per_sec: r.tokens_per_sec,
             cost: r.cost,
+            stage: r.stage,
         })
         .collect())
 }
@@ -419,14 +436,20 @@ struct ChatRequest {
     /// Size of the model's context window in tokens; 0 if unknown.
     #[serde(default)]
     context_size: usize,
+    #[serde(default)]
+    stage: agent::Stage,
+    /// What the user typed, if that was a command such as /review. The new message has
+    /// what the command stands for.
+    #[serde(default)]
+    typed: Option<String>,
 }
 
 impl ChatRequest {
-    /// The new user message. Anything else in last place is rejected, so an
-    /// older message is never stored as if the user had just sent it.
+    /// The new user message, as it is stored. Anything else in last place is rejected, so
+    /// an older message is never stored as if the user had just sent it.
     fn user_message(&self) -> Result<&str, String> {
         match self.messages.last() {
-            Some((role, content)) if role == "user" && !content.is_empty() => Ok(content),
+            Some((role, content)) if role == "user" && !content.is_empty() => Ok(self.typed.as_deref().unwrap_or(content)),
             _ => Err("no user message to send".into()),
         }
     }
@@ -529,7 +552,7 @@ async fn chat_send(
 
     let store = state.lock().unwrap();
     store.db.add_spending(draft.cost().unwrap_or(0.0))?;
-    store.db.add_reply(conv_id, &store.enc(&draft.text)?, stats.tokens, stats.tokens_per_sec, draft.cost())
+    store.db.add_reply(conv_id, &store.enc(&draft.text)?, stats.tokens, stats.tokens_per_sec, draft.cost(), None)
 }
 
 /// Send the conversation to the first provider that works. The reply goes into `draft`.
@@ -719,17 +742,20 @@ async fn agent_send(
         image,
         folder,
         auto_approve,
+        stage: req.stage,
     };
     let mut progress = agent::Progress::default();
     let note = match Abortable::new(agent::run(task, &mut progress, &ask, &mut on_event), stopper).await {
         Ok(result) => result?,
         Err(_) => Some(STOPPED.into()),
     };
+    // One that ended early is not a plan to carry out.
+    let stage = (req.stage == agent::Stage::Plan && note.is_none()).then_some("plan");
     let reply = progress.reply(note)?;
 
     let store = state.lock().unwrap();
     store.db.add_spending(progress.cost().unwrap_or(0.0))?;
-    store.db.add_reply(conv_id, &store.enc(&reply)?, progress.stats.tokens, progress.stats.tokens_per_sec, progress.cost())
+    store.db.add_reply(conv_id, &store.enc(&reply)?, progress.stats.tokens, progress.stats.tokens_per_sec, progress.cost(), stage)
 }
 
 /// Stop the reply being written in a conversation. What is there already is kept.
@@ -816,6 +842,8 @@ async fn translate(
         see_images: false,
         tools: Vec::new(),
         context_size: 0,
+        stage: agent::Stage::Act,
+        typed: None,
     };
     let mut draft = Draft::default();
     let result = Abortable::new(try_providers(&app, &chat, chain, &mut draft), stopper).await;
@@ -966,6 +994,8 @@ pub fn run() {
             answer_approval,
             choose_folder,
             set_approval,
+            set_stage,
+            set_plan_model,
             translate,
             list_translations,
             delete_translation,
@@ -1031,6 +1061,16 @@ mod tests {
         let req = request(serde_json::json!([["user", "a"], ["assistant", "b"], ["user", "c"]]));
         assert_eq!((req.provider_id, req.conversation_id), (1, 2));
         assert_eq!(req.user_message(), Ok("c"));
+    }
+
+    #[test]
+    fn a_command_is_stored_as_it_was_typed() {
+        let mut req = request(serde_json::json!([["user", "Review the changes."]]));
+        assert_eq!((req.stage, req.user_message()), (agent::Stage::Act, Ok("Review the changes.")));
+        req.typed = Some("/review".into());
+        assert_eq!((req.user_message(), req.messages[0].1.as_str()), (Ok("/review"), "Review the changes."));
+        let stages = serde_json::json!(["act", "plan", "look"]);
+        assert_eq!(serde_json::from_value::<Vec<agent::Stage>>(stages).unwrap(), [agent::Stage::Act, agent::Stage::Plan, agent::Stage::Look]);
     }
 
     #[test]

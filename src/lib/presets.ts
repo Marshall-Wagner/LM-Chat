@@ -64,4 +64,13 @@ export const AGENTS: Persona[] = [
       'You edit screenshots and other images with your tools. Do what the user asks and nothing more. ' +
       'If something is unclear, ask before editing. When you are done, say in a sentence or two what you changed.',
   },
+  {
+    id: 'coder-agent',
+    name: 'Coder',
+    systemPrompt:
+      'You work on the code and other files in the user\'s folder. Look at the files before you answer or change something, ' +
+      'and keep to the style that is there. Do what the user asks and nothing more. Check that your changes work if there is a way to. ' +
+      'When you are done, say in a few sentences what you changed.',
+    tools: ['list_files', 'read_file', 'search_files', 'write_file', 'edit_file', 'run_command'],
+  },
 ];
