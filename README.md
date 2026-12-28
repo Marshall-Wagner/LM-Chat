@@ -1,16 +1,19 @@
 # LM Chat
 
-A lightweight, secure Windows AI chat client built with **Tauri 2 + React/TypeScript**. Works with any OpenAI-compatible server — LM Studio, Ollama, OpenRouter, OpenAI, DeepSeek, and more.
+A desktop chat app for LM Studio, Ollama, OpenRouter, OpenAI and other OpenAI-compatible servers. Built for Windows with Tauri 2, React and TypeScript.
 
 ## Features
 
-- 🔌 **Multi-provider** — add as many servers as you like (LM Studio first-class); nothing hard-coded, all typed in by you
-- 🔁 **Fallback chain** — ordered provider/model list with automatic failover on errors or timeouts
-- 🧠 **Context engine** — auto-detects model context size, smart history trimming for small windows (32k etc.), HTTP 400 auto-retry
-- 💬 **Chat UI** — streaming responses, conversation sidebar, per-chat system prompt & temperature, image attach
-- 👤 **Assistant presets** — reusable personas with your own system prompts; translator mode included
-- 🛠️ **Agent mode** — tool-calling loop with local photo-editing tools (crop, filters, resize, watermark…) via the Rust `image` crate
-- 🔐 **Encryption at rest** — API keys and chat messages encrypted with AES-256-GCM; data key wrapped by Windows DPAPI
+- Add as many servers as you like and pick the provider and model per chat
+- Streaming replies with their speed, adjustable temperature, and image attachments for models that can see
+- Assistants: built-in ones, or your own with a name and system prompt
+- Translate: text from one language to another, with a history you can open on the right and a system prompt you can change
+- Agents: a built-in image editor, or your own with a system prompt and a choice of tools. They can crop, resize, cover, blur, box, label and recolor a pasted screenshot. Editing happens on your computer
+- Agents can also read, search and change files and run PowerShell commands, if you tick those tools. They work in a folder you choose, and you approve every change and command. A command can reach files outside the folder, so read it before you allow it
+- A Stop button that keeps what is there so far
+- Older messages are dropped automatically when a chat outgrows the model's context window
+- Optional fallback: if a provider fails, try your others that have the same model, in the order you choose
+- Optional passphrase encryption for chats, translations, system prompts and API keys (AES-256-GCM, Argon2id)
 
 ## Prerequisites
 
@@ -36,7 +39,7 @@ The Windows installer is produced under `src-tauri/target/release/bundle/`.
 
 ## Configuration
 
-Everything is configured in the app's **Settings** screen: server base URL, API token, models, fallback order. Secrets are encrypted before being written to the local SQLite database — only ciphertext lands on disk.
+Servers, fallback and encryption are set up in the Settings screen. Data is stored in a local SQLite database, in plaintext unless you turn on encryption. Server addresses, chat titles, assistant names and agents' folder paths are never encrypted.
 
 ## License
 

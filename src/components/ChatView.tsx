@@ -1,64 +1,102 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Approval,
   ConversationRow,
-  ModelInfo,
+  Mode,
   PlainMessage,
   ProviderRow,
+  ToolInfo,
+  agentSend,
   chatSend,
+  chooseFolder,
   detectContextSize,
-  fetchModels,
   getSetting,
-  listMessages,
-  onChatChunk,
-  onFallback,
   patchConversation,
-  providerApiKey,
+  saveImage,
   setContextOverride,
   setSetting,
+  stopReply,
   trimMessages,
 } from '../lib/api';
-import { PRESETS } from '../lib/presets';
+import { useModels } from '../lib/models';
+import { Persona, toPersona } from '../lib/presets';
+import { Run } from '../lib/runs';
+import ApprovalCard from './ApprovalCard';
+import PersonaEditor from './PersonaEditor';
+import Status from './Status';
 import {
   DEFAULT_CONTEXT,
-  DEFAULT_PRESET,
-  DEFAULT_SYSTEM_PROMPT,
   DEFAULT_TEMPERATURE,
   isDefaultTemperature,
 } from '../lib/defaults';
 
+/** The parts of a conversation that can be changed here. */
+type Settings = Partial<Pick<ConversationRow, 'provider_id' | 'model' | 'temperature' | 'system_prompt' | 'persona' | 'folder'>>;
+
 interface Props {
+  mode: Mode;
   conversation: ConversationRow;
+  messages: PlainMessage[];
+  /** Set while a reply is being written here. */
+  run?: Run;
+  onLoad: (id: number) => void;
+  onStart: (id: number, request: string, before: number, send: () => Promise<void>) => Promise<void>;
+  onAnswer: (id: number, approval: Approval, choice: 'once' | 'all' | 'no') => void;
   providers: ProviderRow[];
+  /** Built-in ones first, then the user's own. */
+  personas: Persona[];
+  tools: ToolInfo[];
+  refreshPersonas: () => Promise<void>;
+  onChange: (patch: Settings) => void;
   onToast: (kind: 'info' | 'ok' | 'warn' | 'err', text: string) => void;
 }
 
 const RESERVE_FOR_REPLY = 1024;
 
-export default function ChatView({ conversation, providers, onToast }: Props) {
-  const [messages, setMessages] = useState<PlainMessage[]>([]);
-  const [streaming, setStreaming] = useState('');
-  const [input, setInput] = useState('');
-  const [sending, setSending] = useState(false);
-
-  const [models, setModels] = useState<ModelInfo[]>([]);
-  const [model, setModel] = useState<string>(conversation.model ?? '');
-  const [providerId, setProviderId] = useState<number>(
-    conversation.provider_id ?? providers[0]?.id ?? -1
+export default function ChatView({
+  mode, conversation, messages: saved, run, onLoad, onStart, onAnswer, providers, personas, tools, refreshPersonas,
+  onChange, onToast,
+}: Props) {
+  const sending = !!run;
+  // While a reply is being written its question may or may not be in the database yet.
+  const messages: PlainMessage[] = useMemo(
+    () =>
+      run
+        ? [
+            ...saved.slice(0, run.before),
+            { id: -1, conversation_id: conversation.id, role: 'user', content: run.request, created_at: 0 },
+          ]
+        : saved,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [saved, run?.request, run?.before, conversation.id]
   );
-  const [temperature, setTemperature] = useState(conversation.temperature ?? DEFAULT_TEMPERATURE);
-  const [systemPrompt, setSystemPrompt] = useState(DEFAULT_SYSTEM_PROMPT);
-  const [presetId, setPresetId] = useState(DEFAULT_PRESET);
+  const [input, setInput] = useState('');
 
-  // attachments: base64 data URLs (v1: appended to the message text as markdown)
+  const [model, setModel] = useState<string>(conversation.model ?? '');
+  const [providerId, setProviderId] = useState<number>(() => {
+    // The chat's provider may have been deleted since it was last used.
+    const saved = providers.find((p) => p.id === conversation.provider_id);
+    return (saved ?? providers[0])?.id ?? -1;
+  });
+  const models = useModels(providers.find((p) => p.id === providerId), onToast);
+  const [temperature, setTemperature] = useState(conversation.temperature ?? DEFAULT_TEMPERATURE);
+  const systemPrompt = conversation.system_prompt;
+  // A deleted assistant leaves its id behind; the chat keeps its prompt.
+  const persona = personas.find((p) => p.id === conversation.persona) ?? personas[0];
+  const allowedTools = persona.tools ?? tools.filter((t) => !t.needs_folder).map((t) => t.name);
+  const usesFolder = mode === 'agent' && tools.some((t) => t.needs_folder && allowedTools.includes(t.name));
+  const [editor, setEditor] = useState<{ persona: Persona | null } | null>(null);
+
+  // Data URLs, appended to the message text as markdown images.
   const [attachments, setAttachments] = useState<string[]>([]);
 
   const [ctxSize, setCtxSize] = useState(DEFAULT_CONTEXT);
   const scrollRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
 
-  // lock: freeze provider/model/temperature/presets against accidental edits.
-  // Persisted as a chat setting (key `lock:<id>`); model & temperature changes
-  // also persist per chat (chat_settings table).
+  // Guards provider, model, temperature and presets against accidental edits.
+  // Saved per chat in settings as `lock:<id>`.
   const [locked, setLocked] = useState(false);
   useEffect(() => {
     getSetting(`lock:${conversation.id}`)
@@ -66,101 +104,69 @@ export default function ChatView({ conversation, providers, onToast }: Props) {
       .catch(() => setLocked(false));
   }, [conversation.id]);
 
+  const save = (settings: Settings) => {
+    onChange(settings);
+    patchConversation(conversation.id, {
+      providerId: settings.provider_id,
+      model: settings.model,
+      temperature: settings.temperature,
+      systemPrompt: settings.system_prompt,
+      persona: settings.persona,
+    }).catch((e) => onToast('err', String(e)));
+  };
+
+  const applyPersona = (p: Persona) => save({ persona: p.id, system_prompt: p.systemPrompt });
+
   const toggleLock = () => {
     const next = !locked;
     setLocked(next);
     setSetting(`lock:${conversation.id}`, next ? '1' : '0').catch(() => undefined);
-    onToast('info', next ? '🔒 Chat controls locked.' : '🔓 Chat controls unlocked.');
+    onToast('info', next ? 'Chat controls locked.' : 'Chat controls unlocked.');
   };
 
   const resetDefaults = () => {
     setTemperature(DEFAULT_TEMPERATURE);
-    setSystemPrompt(DEFAULT_SYSTEM_PROMPT);
-    setPresetId(DEFAULT_PRESET);
-    setCtxSize(DEFAULT_CONTEXT);
-    setCtxOverridden(false);
-    setContextOverride(model, 0).catch(() => undefined);
+    save({ temperature: DEFAULT_TEMPERATURE });
+    applyPersona(personas[0]);
+    setContextOverride(model, 0).then(() => setCtxRev((r) => r + 1)).catch(() => undefined);
     onToast('ok', 'Reset to defaults.');
   };
 
   const changeTemperature = (t: number) => {
     if (locked) return;
     setTemperature(t);
-    patchConversation(conversation.id, { temperature: t }).catch(() => undefined);
+    save({ temperature: t });
   };
 
   const changeProvider = (id: number) => {
     if (locked) return;
     setProviderId(id);
-    patchConversation(conversation.id, { providerId: id }).catch(() => undefined);
+    save({ provider_id: id });
   };
 
   const changeModel = (m: string) => {
     if (locked) return;
     setModel(m);
-    patchConversation(conversation.id, { model: m }).catch(() => undefined);
+    save({ model: m });
   };
 
-  // ---- load history + models ----
-  useEffect(() => {
-    listMessages(conversation.id)
-      .then(setMessages)
+  const pickFolder = () =>
+    chooseFolder(conversation.id)
+      .then((folder) => folder && onChange({ folder }))
       .catch((e) => onToast('err', String(e)));
-    setSystemPrompt('');
-    setPresetId('general');
-    setAttachments([]);
-    setStreaming('');
-  }, [conversation.id]);
 
+  // Load history and models
+  useEffect(() => onLoad(conversation.id), [conversation.id, onLoad]);
+
+  // The saved model may not be offered any more.
   useEffect(() => {
-    if (providerId < 0) return;
-    const p = providers.find((x) => x.id === providerId);
-    if (!p) return;
-    let cancelled = false;
-    (async () => {
-      // Try up to twice — LM Studio can take a moment to respond, and the
-      // previous silent catch left the chat stuck on "no models loaded".
-      let lastErr: unknown = null;
-      // Use the provider's saved (possibly encrypted) API key — needed when
-      // the LM Studio server requires an auth token (LAN setups).
-      let key = '';
-      try {
-        key = await providerApiKey(p.id);
-      } catch {
-        key = '';
-      }
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          const ms = await fetchModels(p.base_url, key);
-          if (!cancelled) {
-            setModels(ms);
-            if (ms.length > 0 && !ms.some((m) => m.id === model)) {
-              setModel(conversation.model ?? ms[0].id);
-            }
-          }
-          lastErr = null;
-          break;
-        } catch (e) {
-          lastErr = e;
-          setModels([]);
-          await new Promise((r) => setTimeout(r, 800));
-        }
-      }
-      if (lastErr && !cancelled) {
-        onToast(
-          'err',
-          `Could not load models from ${p.name}: ${String(lastErr instanceof Error ? lastErr.message : lastErr)}`
-        );
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
+    if (models.length > 0 && !models.some((m) => m.id === model)) setModel(models[0].id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [providerId, conversation.id]);
+  }, [models]);
 
-  // ---- context size detection (manual override wins) ----
+  // A manual context size wins over detection
   const [ctxOverridden, setCtxOverridden] = useState(false);
+  const [ctxRev, setCtxRev] = useState(0); // bump to detect again
   useEffect(() => {
     if (!model) return;
     const meta = models.find((m) => m.id === model)?.context_length ?? null;
@@ -172,10 +178,11 @@ export default function ChatView({ conversation, providers, onToast }: Props) {
           setCtxSize(n);
           return null;
         }
+        setCtxOverridden(false);
         return detectContextSize(model, meta).then(setCtxSize);
       })
       .catch(() => setCtxSize(8192));
-  }, [model, models]);
+  }, [model, models, ctxRev]);
 
   const editCtxSize = async () => {
     const cur = window.prompt(
@@ -190,46 +197,27 @@ export default function ChatView({ conversation, providers, onToast }: Props) {
     }
     try {
       await setContextOverride(model, n);
-      setCtxSize(n > 0 ? n : 8192);
-      setCtxOverridden(n > 0);
-      onToast('ok', n > 0 ? `Context override set to ${n.toLocaleString()} tokens for ${model}.` : 'Context override cleared — auto-detect active.');
+      setCtxRev((r) => r + 1);
+      onToast('ok', n > 0 ? `Context override set to ${n.toLocaleString()} tokens for ${model}.` : 'Context override cleared.');
     } catch (e) {
       onToast('err', String(e));
     }
   };
 
-  // ---- auto scroll ----
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages, streaming]);
+  }, [messages, run]);
 
-  // ---- event listeners for streaming + fallback ----
+  // Grow the message box with its text, up to the max-height in the stylesheet.
   useEffect(() => {
-    let un1: () => void, un2: () => void;
-    Promise.all([
-      onChatChunk((e) => {
-        if (e.conversation_id === conversation.id) {
-          setStreaming((s) => s + e.delta);
-        }
-      }),
-      onFallback((e) => {
-        if (e.conversation_id === conversation.id) {
-          onToast('warn', `⚠️ Fell back after error from ${e.from}: ${truncate(e.error, 120)}`);
-        }
-      }),
-    ]).then(([a, b]) => {
-      un1 = a;
-      un2 = b;
-    });
-    return () => {
-      un1?.();
-      un2?.();
-    };
-  }, [conversation.id]);
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${el.scrollHeight + 2}px`;
+  }, [input]);
 
-  // ---- context meter ----
-  const historyTexts = useMemo(() => messages.map((m) => m.content), [messages]);
+  const historyTexts = useMemo(() => messages.map((m) => countable(m.content)), [messages]);
   const usedTokens = useMemo(
     () => Math.ceil(historyTexts.join('').length / 4) + (systemPrompt ? Math.ceil(systemPrompt.length / 4) : 0),
     [historyTexts, systemPrompt]
@@ -237,7 +225,6 @@ export default function ChatView({ conversation, providers, onToast }: Props) {
   const pct = ctxSize > 0 ? Math.min(100, Math.round((usedTokens / ctxSize) * 100)) : 0;
   const meterClass = pct >= 95 ? 'over' : pct >= 80 ? 'warn' : '';
 
-  // ---- send ----
   const send = useCallback(async () => {
     const text = input.trim();
     if ((!text && attachments.length === 0) || sending) return;
@@ -250,6 +237,15 @@ export default function ChatView({ conversation, providers, onToast }: Props) {
       return;
     }
 
+    const seeImages = models.find((m) => m.id === model)?.vision !== false;
+    if (attachments.length > 0 && !seeImages) {
+      onToast('warn', `${model} can't see images. ${mode === 'agent' ? 'It can still edit them, but only from your description.' : 'Pick a vision model to ask about this one.'}`);
+    }
+
+    if (mode === 'agent' && attachments.length > 1) {
+      onToast('warn', 'Agents edit one image at a time. This one works on the last image you attached.');
+    }
+
     let content = text;
     if (attachments.length > 0) {
       const imgs = attachments.map((a, i) => `![image ${i + 1}](${a})`).join('\n');
@@ -258,54 +254,35 @@ export default function ChatView({ conversation, providers, onToast }: Props) {
 
     setInput('');
     setAttachments([]);
-    setSending(true);
-    setStreaming('');
-
-    // optimistic user bubble
-    const tempUser: PlainMessage = {
-      id: -Date.now(),
-      conversation_id: conversation.id,
-      role: 'user',
-      content,
-      created_at: Date.now() / 1000,
-    };
-    setMessages((m) => [...m, tempUser]);
-
-    // trim history to context budget (keep system prompt + recent turns)
-    const budget = Math.max(512, ctxSize - RESERVE_FOR_REPLY);
-    let history: [string, string][] = messages.map((m) => [m.role, m.content]);
-    try {
-      const keep = await trimMessages(history.map((h) => h[1]), budget, RESERVE_FOR_REPLY);
-      if (keep.length < history.length) {
-        onToast('info', `Context trimmed: kept ${keep.length}/${history.length} older messages.`);
-        history = keep.map((i) => history[i]);
+    await onStart(conversation.id, content, messages.length, async () => {
+      // An agent also needs room for what it reads.
+      const budget = Math.max(512, mode === 'agent' ? Math.floor(ctxSize / 2) : ctxSize - RESERVE_FOR_REPLY);
+      let history: [string, string][] = messages.map((m) => [m.role, m.content]);
+      try {
+        const keep = await trimMessages(history.map((h) => countable(h[1])), budget, RESERVE_FOR_REPLY);
+        if (keep.length < history.length) {
+          onToast('info', `Context trimmed: kept ${keep.length}/${history.length} older messages.`);
+          history = keep.map((i) => history[i]);
+        }
+      } catch {
+        /* trimming is best-effort */
       }
-    } catch {
-      /* trimming is best-effort */
-    }
 
-    history.push(['user', content]);
+      history.push(['user', content]);
 
-    try {
-      await chatSend({
+      const request = {
         providerId,
         model,
         conversationId: conversation.id,
         systemPrompt,
         temperature,
-        messages: history.slice(0, -1), // backend re-adds the user message itself
-      });
-      const fresh = await listMessages(conversation.id);
-      setMessages(fresh);
-    } catch (e) {
-      onToast('err', truncate(String(e), 300));
-      const fresh = await listMessages(conversation.id).catch(() => messages);
-      setMessages(fresh);
-    } finally {
-      setSending(false);
-      setStreaming('');
-    }
-  }, [input, attachments, sending, providerId, model, conversation.id, systemPrompt, temperature, messages, ctxSize]);
+        messages: history, // last entry is the new user message; the backend saves it
+        seeImages,
+        contextSize: ctxSize,
+      };
+      await (mode === 'agent' ? agentSend({ ...request, tools: allowedTools }) : chatSend(request));
+    });
+  }, [input, attachments, sending, providerId, model, conversation.id, systemPrompt, temperature, messages, ctxSize, mode, models, allowedTools, onStart, onToast]);
 
   const onKey = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -314,18 +291,41 @@ export default function ChatView({ conversation, providers, onToast }: Props) {
     }
   };
 
-  const pickFiles = async (files: FileList | null) => {
-    if (!files) return;
-    for (const f of Array.from(files).slice(0, 4)) {
-      const b64 = await readAsDataUrl(f);
-      setAttachments((a) => [...a, b64]);
+  /** Quote the selected part of a reply, or all of it, in the message box. */
+  const quote = (content: string, button: HTMLElement) => {
+    const box = button.closest('.msg')?.querySelector('.msg-text');
+    const sel = window.getSelection();
+    const selected = box?.contains(sel?.anchorNode ?? null) && box.contains(sel?.focusNode ?? null) ? sel?.toString().trim() : '';
+    const quoted = (selected || content.replace(IMAGES, '').trim())
+      .split('\n')
+      .map((line) => (line.trim() ? `> ${line}` : '>'))
+      .join('\n');
+    setInput((cur) => `${cur.trim() ? `${cur.trimEnd()}\n\n` : ''}${quoted}\n\n`);
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+      el.scrollTop = el.scrollHeight;
+    });
+  };
+
+  const copyImage = async (url: string) => {
+    try {
+      const blob = await (await fetch(url)).blob();
+      await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })]);
+      onToast('ok', 'Image copied.');
+    } catch (e) {
+      onToast('err', `Could not copy the image: ${String(e)}`);
     }
   };
 
-  const applyPreset = (id: string) => {
-    setPresetId(id);
-    const p = PRESETS.find((x) => x.id === id);
-    if (p) setSystemPrompt(p.systemPrompt);
+  const pickFiles = async (files: FileList | null) => {
+    if (!files) return;
+    for (const f of Array.from(files).filter((f) => f.type.startsWith('image/')).slice(0, 4)) {
+      const b64 = await readAsDataUrl(f);
+      setAttachments((a) => [...a, b64]);
+    }
   };
 
   return (
@@ -335,9 +335,9 @@ export default function ChatView({ conversation, providers, onToast }: Props) {
           value={providerId}
           onChange={(e) => changeProvider(Number(e.target.value))}
           disabled={locked}
-          title={locked ? 'Chat controls are locked — click 🔒 to unlock' : 'Provider'}
+          title={locked ? 'Locked. Click Unlock to change.' : 'Provider'}
         >
-          {providers.length === 0 && <option value={-1}>No providers — open Settings</option>}
+          {providers.length === 0 && <option value={-1}>No providers yet</option>}
           {providers.map((p) => (
             <option key={p.id} value={p.id}>{p.name}</option>
           ))}
@@ -347,26 +347,32 @@ export default function ChatView({ conversation, providers, onToast }: Props) {
           value={model}
           onChange={(e) => changeModel(e.target.value)}
           disabled={locked || models.length === 0}
-          title={locked ? 'Chat controls are locked — click 🔒 to unlock' : 'Model'}
+          title={locked ? 'Locked. Click Unlock to change.' : 'Model'}
         >
-          {models.length === 0 && <option value="">— no models loaded —</option>}
+          {models.length === 0 && <option value="">No models loaded</option>}
           {models.map((m) => (
             <option key={m.id} value={m.id}>{m.id}</option>
           ))}
         </select>
 
         <div className="preset-chips">
-          {PRESETS.map((p) => (
+          {personas.map((p) => (
             <span
               key={p.id}
-              className={`chip ${presetId === p.id ? 'active' : ''} ${locked ? 'disabled' : ''}`}
-              onClick={() => !locked && applyPreset(p.id)}
-              title={locked ? 'Chat controls are locked — click 🔒 to unlock' : (p.systemPrompt || 'Default assistant')}
+              className={`chip ${persona.id === p.id ? 'active' : ''} ${locked ? 'disabled' : ''}`}
+              onClick={() => !locked && applyPersona(p)}
+              title={locked ? 'Locked. Click Unlock to change.' : (p.systemPrompt || 'No system prompt')}
               style={locked ? { opacity: 0.5, cursor: 'not-allowed' } : undefined}
             >
-              {p.icon} {p.name}
+              {p.name}
             </span>
           ))}
+          {persona.row && (
+            <button className="small" disabled={locked} onClick={() => setEditor({ persona })}>Edit</button>
+          )}
+          <button className="small" disabled={locked} onClick={() => setEditor({ persona: null })}>
+            {mode === 'agent' ? '+ New agent' : '+ New assistant'}
+          </button>
         </div>
 
         <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--muted)' }}>
@@ -387,38 +393,38 @@ export default function ChatView({ conversation, providers, onToast }: Props) {
             onClick={toggleLock}
             style={locked ? { borderColor: 'var(--accent)', color: 'var(--accent)' } : undefined}
           >
-            {locked ? '🔒' : '🔓'}
+            {locked ? 'Unlock' : 'Lock'}
           </button>
           <button
             className="small"
             onClick={resetDefaults}
+            disabled={locked}
             title="Reset temperature, system prompt and context size to defaults"
           >
-            ↺
+            Reset
           </button>
         </div>
 
         <div
           className="context-meter"
           onClick={() => model && editCtxSize()}
-          title={`Estimated ${usedTokens} / ${ctxSize} tokens${ctxOverridden ? ' (manual override)' : ''} — click to set the context window manually`}
+          title={`About ${usedTokens} of ${ctxSize} tokens used${ctxOverridden ? ' (size set manually)' : ''}. Click to set the context size.`}
           style={{ cursor: 'pointer' }}
         >
           <span>{pct}%</span>
           <div className="meter-bar"><div className={`meter-fill ${meterClass}`} style={{ width: `${pct}%` }} /></div>
-          <span className="mono">{fmt(ctxSize)}{ctxOverridden ? '⬤' : ''}</span>
+          <span className="mono">{fmt(ctxSize)}{ctxOverridden ? '*' : ''}</span>
         </div>
       </div>
 
-      {/* system prompt editor (collapsible) */}
       <details style={{ borderBottom: '1px solid var(--border)', background: 'var(--panel)' }}>
         <summary style={{ padding: '6px 16px', cursor: 'pointer', fontSize: 12, color: 'var(--muted)' }}>
-          System prompt {systemPrompt ? '(set)' : '(none)'} — preset: {PRESETS.find((p) => p.id === presetId)?.name}
+          System prompt {systemPrompt ? '(set)' : '(none)'}, {persona.name}
         </summary>
         <div style={{ padding: '0 16px 10px' }}>
           <textarea
             value={systemPrompt}
-            onChange={(e) => setSystemPrompt(e.target.value)}
+            onChange={(e) => save({ system_prompt: e.target.value })}
             placeholder="Custom instructions for this chat…"
             rows={3}
             style={{ width: '100%' }}
@@ -426,24 +432,73 @@ export default function ChatView({ conversation, providers, onToast }: Props) {
         </div>
       </details>
 
+      {usesFolder && (
+        <div className="folder-bar">
+          <span title={conversation.folder ?? undefined}>
+            {conversation.folder ? `Works in ${conversation.folder}` : 'This agent needs a folder to work with files or run commands.'}
+          </span>
+          <button className={`small ${conversation.folder ? '' : 'primary'}`} disabled={sending || locked} onClick={pickFolder}>
+            {conversation.folder ? 'Change' : 'Choose folder'}
+          </button>
+        </div>
+      )}
+
       <div className="messages" ref={scrollRef}>
-        {messages.length === 0 && !streaming && (
+        {messages.length === 0 && (
           <div className="empty-state">
-            <div style={{ fontSize: 32 }}>🤖</div>
-            <div>Start the conversation — messages are encrypted at rest.</div>
+            <div>{mode === 'agent' ? usesFolder ? 'Say what you want done.' : 'Paste a screenshot (Ctrl+V) or click Attach, then say what to change.' : 'Start the conversation.'}</div>
           </div>
         )}
         {messages.map((m) => (
           <div key={m.id} className={`msg ${m.role}`}>
             <div className="role-label">{m.role === 'user' ? 'You' : 'Assistant'}</div>
-            {renderContent(m.content)}
+            <div className="msg-text">{renderContent(m.content, m.role === 'assistant')}</div>
+            {m.role === 'assistant' && (
+              <div className="msg-footer">
+                <button
+                  className="small"
+                  title="Quote this reply, or only the part you have selected"
+                  onMouseDown={(e) => e.preventDefault()} // keep the selection
+                  onClick={(e) => quote(m.content, e.currentTarget)}
+                >
+                  Quote
+                </button>
+                {(m.content.match(IMAGES) ?? []).slice(-1).map((image) => {
+                  const url = image.slice(image.indexOf('(') + 1, -1);
+                  return (
+                    <Fragment key="image">
+                      <button
+                        className="small"
+                        onClick={() => saveImage(url).then((path) => onToast('ok', `Saved to ${path}`)).catch((e) => onToast('err', String(e)))}
+                      >
+                        Save image
+                      </button>
+                      <button className="small" onClick={() => copyImage(url)}>Copy image</button>
+                    </Fragment>
+                  );
+                })}
+                <span className="reply-stats">{replyStats(m)}</span>
+              </div>
+            )}
           </div>
         ))}
-        {streaming && (
+        {run?.text && (
           <div className="assistant msg stream-cursor">
             <div className="role-label">Assistant</div>
-            {renderContent(streaming)}
+            <div className="msg-text">{renderContent(run.text, true)}</div>
           </div>
+        )}
+        {run?.approval ? (
+          <>
+            {run.steps.length > 0 && <Steps steps={run.steps} />}
+            <ApprovalCard
+              approval={run.approval}
+              folder={conversation.folder ?? ''}
+              onAnswer={(choice) => run.approval && onAnswer(conversation.id, run.approval, choice)}
+            />
+          </>
+        ) : (
+          run?.working && <Pending run={run} />
         )}
       </div>
 
@@ -459,28 +514,89 @@ export default function ChatView({ conversation, providers, onToast }: Props) {
       )}
 
       <div className="composer">
-        <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={(e) => pickFiles(e.target.files)} />
-        <button title="Attach image" onClick={() => fileRef.current?.click()}>📎</button>
+        <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={(e) => {
+          pickFiles(e.target.files);
+          e.target.value = ''; // so the same file can be picked again
+        }} />
+        <button title="Attach image" onClick={() => fileRef.current?.click()}>Attach</button>
         <textarea
+          ref={inputRef}
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={onKey}
+          onPaste={(e) => {
+            // Word and Excel add a picture of the copied text; paste the text then.
+            if (e.clipboardData.files.length === 0 || e.clipboardData.getData('text/plain')) return;
+            e.preventDefault();
+            pickFiles(e.clipboardData.files);
+          }}
           placeholder="Message… (Enter to send, Shift+Enter for newline)"
           rows={1}
         />
-        <button className="primary" onClick={send} disabled={sending || (!input.trim() && attachments.length === 0)}>
-          {sending ? '…' : 'Send'}
-        </button>
+        {sending ? (
+          <button className="primary" onClick={() => stopReply(conversation.id).catch((e) => onToast('err', String(e)))}>
+            Stop
+          </button>
+        ) : (
+          <button className="primary" onClick={send} disabled={!input.trim() && attachments.length === 0}>Send</button>
+        )}
       </div>
+
+      {editor && (
+        <PersonaEditor
+          mode={mode}
+          persona={editor.persona?.row ?? null}
+          tools={tools}
+          onSaved={async (row) => {
+            setEditor(null);
+            await refreshPersonas();
+            applyPersona(toPersona(row));
+          }}
+          onDeleted={async () => {
+            setEditor(null);
+            applyPersona(personas[0]);
+            await refreshPersonas();
+          }}
+          onClose={() => setEditor(null)}
+          onToast={onToast}
+        />
+      )}
     </>
   );
 }
 
-// ---- helpers ----
-
-function truncate(s: string, n: number) {
-  return s.length > n ? s.slice(0, n) + '…' : s;
+/** Shown while the server is busy but not writing the reply. */
+function Pending({ run }: { run: Run }) {
+  const label = run.doing || (run.thinking ? 'Thinking' : run.steps.length > 0 ? 'Working' : 'Waiting for the server');
+  return (
+    <Steps steps={run.steps}>
+      <Status label={label} since={run.since} />
+    </Steps>
+  );
 }
+
+/** What an agent has done so far. */
+function Steps({ steps, children }: { steps: string[]; children?: ReactNode }) {
+  return (
+    <div className="msg assistant pending" role="status">
+      {steps.map((step, i) => <div key={i}>{renderContent(step)}</div>)}
+      {children}
+    </div>
+  );
+}
+
+function replyStats(m: PlainMessage) {
+  const speed = m.tokens_per_sec != null ? `${m.tokens_per_sec.toFixed(1)} tokens/s` : '';
+  // Without a count from the server the speed is an estimate.
+  if (m.tokens == null) return speed && `about ${speed}`;
+  return [speed, `${m.tokens.toLocaleString()} tokens`].filter(Boolean).join(', ');
+}
+
+/** Attached images, stored in the message text as markdown. */
+const IMAGES = /!\[image \d+\]\(data:image\/[^)]+\)/g;
+
+/** Message text for estimating tokens: an image costs about 1000, not its file size. */
+const countable = (content: string) => content.replace(IMAGES, ' '.repeat(4000));
 
 function fmt(n: number) {
   return n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
@@ -495,14 +611,20 @@ function readAsDataUrl(f: File): Promise<string> {
   });
 }
 
-/** Renders message content, turning markdown image data-URLs into <img> tags. */
-function renderContent(content: string) {
+/** Renders message content: attached images, quotes (lines starting with "> ") and text. */
+function renderContent(content: string, fullWidth = false) {
   const parts = content.split(/(!\[image \d+\]\(data:image\/[^)]+\))/g);
   return parts.map((part, i) => {
     const m = part.match(/^!\[image \d+\]\((data:image\/[^)]+)\)$/);
     if (m) {
-      return <img key={i} src={m[1]} alt="attached" style={{ maxWidth: 280, borderRadius: 8, margin: '4px 0', display: 'block' }} />;
+      return <img key={i} src={m[1]} alt="attached" style={{ maxWidth: fullWidth ? '100%' : 280, borderRadius: 8, margin: '4px 0', display: 'block' }} />;
     }
-    return <span key={i}>{part}</span>;
+    return part.split(/((?:^>(?: .*)?(?:\n|$))+)/m).map((text, j) =>
+      j % 2 === 1 ? (
+        <blockquote key={`${i}-${j}`}>{text.trimEnd().replace(/^> ?/gm, '')}</blockquote>
+      ) : (
+        <span key={`${i}-${j}`}>{j > 0 ? text.replace(/^\n/, '') : text}</span>
+      )
+    );
   });
 }

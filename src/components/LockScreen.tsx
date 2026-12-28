@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { vault_unlock } from '../lib/api';
 
 interface Props {
-  onUnlock: () => void;
+  onUnlock: (notice: string | null) => void;
 }
 
 export default function LockScreen({ onUnlock }: Props) {
@@ -19,8 +19,7 @@ export default function LockScreen({ onUnlock }: Props) {
     setLoading(true);
     setError(null);
     try {
-      await vault_unlock(passphrase);
-      onUnlock();
+      onUnlock(await vault_unlock(passphrase));
     } catch (err: any) {
       setError(err?.toString() || 'Failed to unlock');
     } finally {
@@ -31,8 +30,8 @@ export default function LockScreen({ onUnlock }: Props) {
   return (
     <div className="lock-screen">
       <div className="lock-card">
-        <h1>🔒 LM Chat</h1>
-        <p>Your vault is encrypted. Enter your passphrase to unlock.</p>
+        <h1>LM Chat</h1>
+        <p>Enter your passphrase to unlock your chats.</p>
         <form onSubmit={handleSubmit}>
           <input
             type="password"

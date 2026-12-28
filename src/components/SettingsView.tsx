@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
   ProviderRow,
-  listProviders,
   addProvider,
   updateProvider,
   deleteProvider,
@@ -16,26 +15,26 @@ import {
 } from '../lib/api';
 
 interface Props {
+  providers: ProviderRow[];
+  refreshProviders: () => Promise<void>;
   onToast: (kind: 'info' | 'ok' | 'warn' | 'err', text: string) => void;
 }
 
 const KINDS = ['openai-compatible', 'lm-studio', 'ollama'];
 
-export default function SettingsView({ onToast }: Props) {
-  const [providers, setProviders] = useState<ProviderRow[]>([]);
+export default function SettingsView({ providers, refreshProviders, onToast }: Props) {
   const [editing, setEditing] = useState<Partial<ProviderRow> | null>(null);
   const [fallbackOrder, setFallbackOrder] = useState<string>('');
+  const [fallbackEnabled, setFallbackEnabled] = useState(false);
 
-  // form state
   const [name, setName] = useState('');
   const [baseUrl, setBaseUrl] = useState('http://localhost:1234/v1');
   const [apiKey, setApiKey] = useState('');
   const [kind, setKind] = useState('lm-studio');
 
-  // test state per provider id being tested (or -1 for the draft form)
+  // id is -1 for the unsaved form
   const [testResult, setTestResult] = useState<{ id: number; ok: boolean; text: string } | null>(null);
 
-  // security / vault state
   const [vaultEnabled, setVaultEnabled] = useState(false);
   const [newPass, setNewPass] = useState('');
   const [oldPass, setOldPass] = useState('');
@@ -51,27 +50,18 @@ export default function SettingsView({ onToast }: Props) {
     try {
       await fn();
       onToast('ok', okMsg);
-      const s = await vault_status();
-      setVaultEnabled(s.enabled);
       setNewPass(''); setOldPass(''); setShowChange(false);
     } catch (e) {
       onToast('err', String(e));
-    } finally {
-      setVaultBusy(false);
     }
+    // Refresh even after an error: encryption can be on with only the cleanup failing.
+    await vault_status().then((s) => setVaultEnabled(s.enabled)).catch(() => {});
+    setVaultBusy(false);
   }
 
-  const refresh = async () => {
-    try {
-      setProviders(await listProviders());
-    } catch (e) {
-      onToast('err', String(e));
-    }
-  };
-
   useEffect(() => {
-    refresh();
     getSetting('fallback_order').then((v) => setFallbackOrder(v ?? '')).catch(() => {});
+    getSetting('fallback_enabled').then((v) => setFallbackEnabled(v === '1')).catch(() => {});
   }, []);
 
   const startAdd = () => {
@@ -87,7 +77,7 @@ export default function SettingsView({ onToast }: Props) {
     setEditing(p);
     setName(p.name);
     setBaseUrl(p.base_url);
-    setApiKey(''); // encrypted at rest; user re-types to change
+    setApiKey(''); // the saved key is never shown; blank keeps it
     setKind(p.kind);
     setTestResult(null);
   };
@@ -99,14 +89,14 @@ export default function SettingsView({ onToast }: Props) {
     }
     try {
       if (editing && editing.id !== undefined && editing.id >= 0) {
-        await updateProvider(editing.id, name.trim(), baseUrl.trim(), apiKey, kind);
+        await updateProvider(editing.id, name.trim(), baseUrl.trim(), apiKey.trim(), kind);
         onToast('ok', `Updated "${name}".`);
       } else {
-        await addProvider(name.trim(), baseUrl.trim(), apiKey, kind);
+        await addProvider(name.trim(), baseUrl.trim(), apiKey.trim(), kind);
         onToast('ok', `Added "${name}".`);
       }
+      await refreshProviders();
       setEditing(null);
-      refresh();
     } catch (e) {
       onToast('err', String(e));
     }
@@ -117,7 +107,7 @@ export default function SettingsView({ onToast }: Props) {
     try {
       await deleteProvider(p.id);
       onToast('ok', `Deleted "${p.name}".`);
-      refresh();
+      await refreshProviders();
     } catch (e) {
       onToast('err', String(e));
     }
@@ -127,13 +117,12 @@ export default function SettingsView({ onToast }: Props) {
     setTestResult({ id, ok: false, text: 'Testing…' });
     try {
       const n = await testConnection(url, key);
-      setTestResult({ id, ok: true, text: `Connected — ${n} model${n === 1 ? '' : 's'} found` });
+      setTestResult({ id, ok: true, text: `Connected, ${n} model${n === 1 ? '' : 's'} found` });
     } catch (e) {
       setTestResult({ id, ok: false, text: String(e) });
     }
   };
 
-  // Test a saved provider using its stored (decrypted) API key.
   const testSaved = async (p: ProviderRow) => {
     let key = '';
     try {
@@ -144,8 +133,34 @@ export default function SettingsView({ onToast }: Props) {
     await test(p.id, p.base_url, key);
   };
 
+  const toggleFallback = async (on: boolean) => {
+    setFallbackEnabled(on);
+    try {
+      await setSetting('fallback_enabled', on ? '1' : '0');
+    } catch (e) {
+      setFallbackEnabled(!on);
+      onToast('err', String(e));
+    }
+  };
+
+  // The form never shows the saved key, so a blank field means "use the saved one".
+  const testForm = async () => {
+    let key = apiKey.trim();
+    if (!key && editing?.id !== undefined && editing.id >= 0) {
+      try {
+        key = await providerApiKey(editing.id);
+      } catch (e) {
+        setTestResult({ id: -1, ok: false, text: String(e) });
+        return;
+      }
+    }
+    await test(-1, baseUrl, key);
+  };
+
   const moveFallback = async (idx: number, dir: -1 | 1) => {
-    const order = fallbackOrder ? fallbackOrder.split(',').map(Number).filter((n) => !isNaN(n)) : providers.map((p) => p.id);
+    // Start from the list on screen: the saved order can miss new providers or
+    // still contain deleted ones.
+    const order = orderedProviders.map((p) => p.id);
     const j = idx + dir;
     if (j < 0 || j >= order.length) return;
     [order[idx], order[j]] = [order[j], order[idx]];
@@ -176,7 +191,7 @@ export default function SettingsView({ onToast }: Props) {
         <h3>Providers</h3>
         {providers.length === 0 && !editing && (
           <p style={{ color: 'var(--muted)' }}>
-            No providers yet. Add LM Studio first — it speaks the OpenAI-compatible API at{' '}
+            No providers yet. LM Studio's default address is{' '}
             <span className="mono">http://localhost:1234/v1</span>.
           </p>
         )}
@@ -207,7 +222,7 @@ export default function SettingsView({ onToast }: Props) {
             </div>
             <div className="form-row">
               <label>API key</label>
-              <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={editing && editing.id !== undefined && editing.id >= 0 ? '(saved — leave blank to keep, or type to change)' : '(optional — leave blank for LM Studio)'} />
+              <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={editing.api_key_enc ? '•••••••• (saved, type to replace)' : 'Optional'} />
             </div>
             <div className="form-row">
               <label>Type</label>
@@ -219,7 +234,7 @@ export default function SettingsView({ onToast }: Props) {
             </div>
             <div className="form-row">
               <label />
-              <button onClick={() => test(-1, baseUrl, apiKey)}>Test connection</button>
+              <button onClick={testForm}>Test connection</button>
               {testResult && testResult.id === -1 && (
                 <span className={`badge ${testResult.ok ? 'ok' : 'err'}`}>{testResult.text}</span>
               )}
@@ -243,8 +258,13 @@ export default function SettingsView({ onToast }: Props) {
         <div className="card">
           <h3>Fallback chain</h3>
           <p style={{ color: 'var(--muted)', marginTop: 0 }}>
-            If the selected provider fails, LM Chat tries these in order. Use ▲▼ to reorder.
+            If the selected provider fails, LM Chat can send the conversation to the next provider below
+            that has the same model. This includes any cloud providers in the list. Use ▲▼ to reorder.
           </p>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
+            <input type="checkbox" checked={fallbackEnabled} onChange={(e) => toggleFallback(e.target.checked)} />
+            Use fallback providers
+          </label>
           {orderedProviders.map((p, i) => (
             <div className="provider-item" key={p.id}>
               <span style={{ width: 20, color: 'var(--muted)' }}>{i + 1}.</span>
@@ -257,12 +277,12 @@ export default function SettingsView({ onToast }: Props) {
       )}
 
       <div className="card">
-        <h3>🔐 Security</h3>
+        <h3>Security</h3>
         {!vaultEnabled ? (
           <>
             <p style={{ color: 'var(--muted)', marginTop: 0 }}>
-              Encrypt chat history, system prompts and API keys at rest with AES-256-GCM. Your passphrase is
-              stretched with Argon2id — the key lives in memory only and never touches disk.
+              Encrypts chats, translations, system prompts and API keys with AES-256-GCM. The key is derived from your
+              passphrase with Argon2id and is never written to disk.
             </p>
             <div className="form-row">
               <label>Passphrase</label>
@@ -273,13 +293,13 @@ export default function SettingsView({ onToast }: Props) {
               <button
                 className="primary"
                 disabled={vaultBusy || newPass.length < 4}
-                onClick={() => doVault(() => vault_setup(newPass), 'Encryption enabled — existing data re-encrypted.')}
+                onClick={() => doVault(() => vault_setup(newPass), 'Encryption enabled.')}
               >
                 {vaultBusy ? 'Working…' : 'Enable encryption'}
               </button>
             </div>
             <p style={{ color: 'var(--muted)', fontSize: 12, marginBottom: 0 }}>
-              ⚠️ If you forget your passphrase, your data cannot be recovered.
+              If you forget your passphrase, your data cannot be recovered.
             </p>
           </>
         ) : (
@@ -296,7 +316,7 @@ export default function SettingsView({ onToast }: Props) {
                   disabled={vaultBusy}
                   onClick={() => {
                     const p = prompt('Enter your current passphrase to disable encryption:');
-                    if (p !== null) doVault(() => vault_disable(p), 'Encryption disabled — data stored as plaintext.');
+                    if (p !== null) doVault(() => vault_disable(p), 'Encryption disabled. Data is now stored as plaintext.');
                   }}
                 >
                   Disable encryption

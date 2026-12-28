@@ -13,13 +13,13 @@
     "windows": [
       {
         "title": "LM Chat",
-        "width": 800,
-        "height": 600,
+        "width": 1100,
+        "height": 720,
         "devtools": true
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost data:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'"
     }
   },
   "bundle": {

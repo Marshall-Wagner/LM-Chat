@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 
-// ---- types ----
+// Types
 
 export interface ProviderRow {
   id: number;
@@ -11,14 +11,47 @@ export interface ProviderRow {
   kind: string;
 }
 
+export type Mode = 'chat' | 'agent';
+
 export interface ConversationRow {
   id: number;
   title: string;
-  system_prompt_enc: string;
+  system_prompt: string;
   provider_id: number | null;
   model: string | null;
   temperature: number;
   created_at: number;
+  kind: Mode;
+  /** Id of the assistant or agent in use; null means the first built-in one. */
+  persona: string | null;
+  /** Folder the agent may work in. */
+  folder: string | null;
+}
+
+/** An assistant or agent made by the user. */
+export interface PersonaRow {
+  id: number;
+  kind: Mode;
+  name: string;
+  system_prompt: string;
+  tools: string[];
+}
+
+export interface ToolInfo {
+  name: string;
+  label: string;
+  /** Works with files or commands, not images. */
+  needs_folder: boolean;
+}
+
+/** Something an agent may only do if the user agrees. */
+export interface Approval {
+  id: number;
+  kind: 'command' | 'change';
+  title: string;
+  removed: string;
+  /** The command, or the new lines. */
+  added: string;
 }
 
 export interface PlainMessage {
@@ -27,17 +60,21 @@ export interface PlainMessage {
   role: string;
   content: string;
   created_at: number;
+  /** Replies only: length and speed, if known. */
+  tokens?: number | null;
+  tokens_per_sec?: number | null;
 }
 
 export interface ModelInfo {
   id: string;
   context_length?: number | null;
+  /** null if the server does not say */
+  vision?: boolean | null;
 }
 
 export interface ChatChunkEvent {
   conversation_id: number;
   delta: string;
-  done: boolean;
 }
 
 export interface FallbackEvent {
@@ -46,7 +83,7 @@ export interface FallbackEvent {
   error: string;
 }
 
-// ---- provider commands ----
+// Providers
 
 export const listProviders = () => invoke<ProviderRow[]>('list_providers');
 
@@ -66,12 +103,12 @@ export const testConnection = (baseUrl: string, apiKey: string) =>
 export const fetchModels = (baseUrl: string, apiKey: string) =>
   invoke<ModelInfo[]>('fetch_models', { baseUrl, apiKey });
 
-// ---- conversation commands ----
+// Conversations
 
 export const listConversations = () => invoke<ConversationRow[]>('list_conversations');
 
-export const addConversation = (title: string, systemPrompt: string) =>
-  invoke<number>('add_conversation', { title, systemPrompt });
+export const addConversation = (title: string, systemPrompt: string, kind: Mode) =>
+  invoke<number>('add_conversation', { title, systemPrompt, kind });
 
 export const updateConversation = (
   id: number,
@@ -99,6 +136,7 @@ export const patchConversation = (
     providerId?: number | null;
     model?: string | null;
     temperature?: number | null;
+    persona?: string | null;
   }
 ) =>
   invoke<void>('patch_conversation', {
@@ -108,11 +146,30 @@ export const patchConversation = (
     providerId: patch.providerId ?? null,
     model: patch.model ?? null,
     temperature: patch.temperature ?? null,
+    persona: patch.persona ?? null,
   });
+
+/** Lets the user pick the folder an agent may work in. Resolves to null if they cancel. */
+export const chooseFolder = (id: number) => invoke<string | null>('choose_folder', { id });
 
 export const deleteConversation = (id: number) => invoke<void>('delete_conversation', { id });
 
-// ---- message commands ----
+// Assistants and agents
+
+export const listPersonas = () => invoke<PersonaRow[]>('list_personas');
+
+/** Without an id this adds a new one. Resolves to the id. */
+export const savePersona = (p: Omit<PersonaRow, 'id'> & { id: number | null }) =>
+  invoke<number>('save_persona', { id: p.id, kind: p.kind, name: p.name, systemPrompt: p.system_prompt, tools: p.tools });
+
+export const deletePersona = (id: number) => invoke<void>('delete_persona', { id });
+
+export const listTools = () => invoke<ToolInfo[]>('list_tools');
+
+/** Saves to the Pictures folder. Resolves to the path. */
+export const saveImage = (dataUrl: string) => invoke<string>('save_image', { dataUrl });
+
+// Messages
 
 export const listMessages = (conversationId: number) =>
   invoke<PlainMessage[]>('list_messages', { conversationId });
@@ -120,14 +177,12 @@ export const listMessages = (conversationId: number) =>
 export const addMessage = (conversationId: number, role: string, content: string) =>
   invoke<number>('add_message', { conversationId, role, content });
 
-// ---- settings commands ----
+// Settings
 
 export const getSetting = (key: string) => invoke<string | null>('get_setting', { key });
 
 export const setSetting = (key: string, value: string) =>
   invoke<void>('set_setting', { key, value });
-
-// ---- chat command ----
 
 export interface ChatRequestPayload {
   providerId: number;
@@ -136,18 +191,62 @@ export interface ChatRequestPayload {
   systemPrompt: string;
   temperature: number;
   messages: [string, string][];
+  seeImages: boolean;
+  /** Agents only: names of the tools it may use. */
+  tools?: string[];
+  contextSize?: number;
 }
 
-export const chatSend = (req: ChatRequestPayload) => invoke<string>('chat_send', { req });
+export const chatSend = (req: ChatRequestPayload) => invoke<void>('chat_send', { req });
 
-// ---- agent tools ----
+export const agentSend = (req: ChatRequestPayload) => invoke<void>('agent_send', { req });
 
-export const runImageTool = (name: string, args: Record<string, unknown>, imageB64: string) =>
-  invoke<string>('run_image_tool', { name, args, imageB64 });
+/** Stops the reply being written in a chat. What is there already is kept. */
+export const stopReply = (conversationId: number) => invoke<void>('stop_reply', { conversationId });
 
-export const getToolSchemas = () => invoke<unknown[]>('get_tool_schemas');
+export const stopAllReplies = () => invoke<void>('stop_all_replies');
 
-// ---- context helpers ----
+/** `all` also allows the other file changes in the same reply. */
+export const answerApproval = (conversationId: number, id: number, answer: 'once' | 'all' | 'no') =>
+  invoke<void>('answer_approval', { conversationId, id, answer });
+
+// Translation
+
+/** Stands in for a conversation id in events and in `stopReply`. */
+export const TRANSLATION = 0;
+
+export interface TranslationRow {
+  id: number;
+  /** Empty if the model had to detect it. */
+  source_lang: string;
+  target_lang: string;
+  source: string;
+  result: string;
+  created_at: number;
+}
+
+export interface Translated {
+  text: string;
+  tokens_per_sec: number | null;
+  /** The new history entry; null if the user stopped it. */
+  saved: TranslationRow | null;
+}
+
+export const translate = (req: { providerId: number; model: string; prompt: string; from: string; to: string; text: string }) =>
+  invoke<Translated>('translate', { req });
+
+/** Newest first. */
+export const listTranslations = () => invoke<TranslationRow[]>('list_translations');
+
+/** null deletes all of them. */
+export const deleteTranslation = (id: number | null) => invoke<void>('delete_translation', { id });
+
+/** The user's own translator prompt, or null if they use the built-in one. */
+export const translatorPrompt = () => invoke<string | null>('translator_prompt');
+
+export const setTranslatorPrompt = (prompt: string | null) => invoke<void>('set_translator_prompt', { prompt });
+
+// Context size
 
 export const detectContextSize = (model: string, providerMetadata?: number | null) =>
   invoke<number>('detect_context_size', { model, providerMetadata: providerMetadata ?? null });
@@ -159,17 +258,43 @@ export const setContextOverride = (model: string, tokens: number) =>
 export const trimMessages = (messages: string[], budgetTokens: number, reserveForReply: number) =>
   invoke<number[]>('trim_messages', { messages, budgetTokens, reserveForReply });
 
-// ---- event listeners ----
+// Events
 
 export function onChatChunk(cb: (e: ChatChunkEvent) => void): Promise<UnlistenFn> {
   return listen<ChatChunkEvent>('chat-chunk', (ev) => cb(ev.payload));
+}
+
+/** Fires once when the model starts reasoning before it answers. */
+export function onThinking(cb: (e: { conversation_id: number }) => void): Promise<UnlistenFn> {
+  return listen<{ conversation_id: number }>('chat-thinking', (ev) => cb(ev.payload));
+}
+
+/** Fires each time an agent finishes using a tool. */
+export function onAgentStep(cb: (e: { conversation_id: number; label: string }) => void): Promise<UnlistenFn> {
+  return listen<{ conversation_id: number; label: string }>('agent-step', (ev) => cb(ev.payload));
+}
+
+/** Fires when an agent starts something that can take a while. */
+export function onAgentDoing(cb: (e: { conversation_id: number; label: string }) => void): Promise<UnlistenFn> {
+  return listen<{ conversation_id: number; label: string }>('agent-doing', (ev) => cb(ev.payload));
+}
+
+interface ApprovalEvent {
+  conversation_id: number;
+  id: number;
+  question: Omit<Approval, 'id'>;
+}
+
+/** Fires when an agent needs the user's permission. It waits for `answerApproval`. */
+export function onAgentApproval(cb: (e: ApprovalEvent) => void): Promise<UnlistenFn> {
+  return listen<ApprovalEvent>('agent-approval', (ev) => cb(ev.payload));
 }
 
 export function onFallback(cb: (e: FallbackEvent) => void): Promise<UnlistenFn> {
   return listen<FallbackEvent>('chat-fallback', (ev) => cb(ev.payload));
 }
 
-// ---- vault commands ----
+// Vault
 
 export interface VaultStatus {
   enabled: boolean;
@@ -184,8 +309,9 @@ export async function vault_setup(passphrase: string): Promise<void> {
   await invoke('vault_setup', { passphrase });
 }
 
-export async function vault_unlock(passphrase: string): Promise<void> {
-  await invoke('vault_unlock', { passphrase });
+/** Resolves to a notice to show the user, or null. */
+export async function vault_unlock(passphrase: string): Promise<string | null> {
+  return invoke('vault_unlock', { passphrase });
 }
 
 export async function vault_change(oldPassphrase: string, newPassphrase: string): Promise<void> {

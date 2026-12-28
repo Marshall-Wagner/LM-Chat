@@ -1,16 +1,15 @@
-// Context engine: token estimation, context-size detection and smart trimming.
+// Context window sizes and history trimming.
 
-/// Rough token estimate (~4 chars per token). Good enough for budgeting.
+/// Rough estimate: 4 characters per token.
 pub fn estimate_tokens(text: &str) -> usize {
     (text.chars().count() / 4).max(1)
 }
 
-/// Built-in lookup table by model-name patterns → context window size.
-/// Checked after provider metadata, before manual override default.
+/// Known context sizes by model name. The first matching pattern wins, so more
+/// specific names have to come first.
 fn known_context_size(model: &str) -> Option<usize> {
     let m = model.to_lowercase();
     let table: &[(&[&str], usize)] = &[
-        // (patterns, tokens)
         (&["gpt-4o-mini", "gpt-4o"], 128_000),
         (&["gpt-4-turbo"], 128_000),
         (&["gpt-4"], 8_192),
@@ -39,21 +38,18 @@ fn known_context_size(model: &str) -> Option<usize> {
     None
 }
 
-/// Detect context window: provider metadata first, then lookup table, else default.
 pub fn detect_context_size(model: &str, provider_metadata: Option<usize>) -> usize {
     if let Some(n) = provider_metadata {
         return n;
     }
-    known_context_size(model).unwrap_or(8_192) // conservative default
+    known_context_size(model).unwrap_or(8_192)
 }
 
-/// Trim a message list so the estimated token count fits within `budget`.
-/// Keeps the system prompt (if any) and as many recent messages as fit.
-/// Returns indices of kept messages (always includes last message if it fits alone).
+/// Indices of the most recent messages that fit in the budget. The last message
+/// is always kept, even if it is too long on its own.
 pub fn trim_to_budget(messages: &[String], budget_tokens: usize, reserve_for_reply: usize) -> Vec<usize> {
     let budget = budget_tokens.saturating_sub(reserve_for_reply);
 
-    // Always keep system prompt at index 0 when role is embedded in content prefix.
     let mut kept: Vec<usize> = Vec::new();
     let mut used = 0usize;
 
@@ -64,7 +60,6 @@ pub fn trim_to_budget(messages: &[String], budget_tokens: usize, reserve_for_rep
         }
         kept.push(i);
         used += t;
-        // If even the newest message alone exceeds budget, keep it anyway.
         if i == 0 {
             break;
         }

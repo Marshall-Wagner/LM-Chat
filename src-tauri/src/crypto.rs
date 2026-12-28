@@ -1,10 +1,13 @@
-// Optional passphrase-based encryption at rest.
+// Passphrase encryption for stored values.
 //
-// When the vault is enabled, a user passphrase is stretched with argon2id
-// (pure software — no DPAPI dependency). The 32-byte argon2 output serves two
-// purposes:
-//   * verifier hash  -> stored on disk to check the passphrase on unlock
-//   * encryption key -> HKDF(argon2_output) used for AES-256-GCM row values
+// The passphrase is stretched with argon2id, then HKDF splits the 32-byte output
+// into two independent values:
+//   * verifier       -> stored on disk to check the passphrase on unlock
+//   * encryption key -> only ever in memory, used for AES-256-GCM row values
+//
+// The raw argon2 output must never be stored, because the encryption key can be
+// derived from it. The first version did store it as the verifier; see
+// `Verified::Legacy`.
 //
 // Ciphertext format on disk: "hex(nonce):hex(ciphertext)".
 
@@ -19,9 +22,9 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
 const NONCE_LEN: usize = 12;
+const TAG_LEN: usize = 16;
 const SALT_LEN: usize = 16;
-// Argon2id parameters (~19 MiB, fast enough for interactive unlock).
-const M_COST: u32 = 19 * 1024; // 19456 KiB
+const M_COST: u32 = 19 * 1024; // KiB
 const T_COST: u32 = 2;
 const PARALLELISM: u32 = 1;
 
@@ -39,34 +42,59 @@ pub fn derive_key(passphrase: &str, salt: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Derive the AES-256 key from the argon2 output via HKDF-SHA256.
-pub fn encrypt_key_from_argon2(raw: &[u8; 32]) -> [u8; 32] {
-    let hk = Hkdf::<Sha256>::new(None, raw);
-    let mut key = [0u8; 32];
-    hk.expand(b"lmchat-encryption-key-v1", &mut key)
-        .expect("hkdf expand failed");
-    key
+fn expand(raw: &[u8; 32], info: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    Hkdf::<Sha256>::new(None, raw).expand(info, &mut out).expect("hkdf expand failed");
+    out
 }
 
-/// Convert a byte slice to a fixed-size array (for aes-gcm KeyInit).
+const KEY_INFO: &[u8] = b"lmchat-encryption-key-v1";
+const VERIFIER_INFO: &[u8] = b"lmchat-verifier-v2";
+
+/// Everything derived from a passphrase and salt.
+pub struct VaultKeys {
+    pub crypto: Crypto,
+    /// Safe to store: reveals neither the passphrase nor the encryption key.
+    pub verifier: [u8; 32],
+    raw: [u8; 32],
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Verified {
+    Current,
+    /// Right passphrase, but the vault stores the raw argon2 output, so anyone
+    /// with the file can decrypt it. Must be re-encrypted under a new salt.
+    Legacy,
+}
+
+impl VaultKeys {
+    pub fn derive(passphrase: &str, salt: &[u8]) -> Self {
+        let raw = derive_key(passphrase, salt);
+        Self { crypto: Crypto::new(expand(&raw, KEY_INFO)), verifier: expand(&raw, VERIFIER_INFO), raw }
+    }
+
+    /// Constant-time check against the stored verifier. None = wrong passphrase.
+    pub fn check(&self, stored: &[u8]) -> Option<Verified> {
+        if self.verifier.as_slice().ct_eq(stored).into() {
+            Some(Verified::Current)
+        } else if self.raw.as_slice().ct_eq(stored).into() {
+            Some(Verified::Legacy)
+        } else {
+            None
+        }
+    }
+}
+
 fn to_array<const N: usize>(bytes: &[u8]) -> [u8; N] {
     bytes.try_into().expect("array length mismatch")
 }
 
-/// Generate a fresh random salt for the vault.
 pub fn new_salt() -> [u8; SALT_LEN] {
     let mut s = [0u8; SALT_LEN];
     rand::thread_rng().fill_bytes(&mut s);
     s
 }
 
-/// Constant-time check of a passphrase against a stored verifier hash.
-pub fn verify(passphrase: &str, salt: &[u8], stored_verifier: &[u8]) -> bool {
-    let raw = derive_key(passphrase, salt);
-    raw.as_slice().ct_eq(stored_verifier).into()
-}
-
-/// AES-256-GCM encryptor bound to a 32-byte key.
 pub struct Crypto {
     key: [u8; 32],
 }
@@ -81,7 +109,7 @@ impl Crypto {
         Aes256Gcm::new((&key_array).into())
     }
 
-    /// Encrypt `plaintext` → "hex(nonce):hex(ciphertext)".
+    /// Returns "hex(nonce):hex(ciphertext)".
     pub fn encrypt(&self, plaintext: &str) -> Result<String, String> {
         let mut nonce_bytes = [0u8; NONCE_LEN];
         rand::thread_rng().fill_bytes(&mut nonce_bytes);
@@ -113,9 +141,18 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+/// Whether a stored value has the shape `encrypt` produces. Ordinary text that
+/// happens to contain a colon does not.
+pub fn looks_encrypted(s: &str) -> bool {
+    let is_hex = |s: &str| s.len() % 2 == 0 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    s.split_once(':')
+        .is_some_and(|(n, c)| n.len() == NONCE_LEN * 2 && c.len() >= TAG_LEN * 2 && is_hex(n) && is_hex(c))
+}
+
 fn unhex(s: &str) -> Result<Vec<u8>, String> {
-    if s.len() % 2 != 0 {
-        return Err("odd hex length".into());
+    // Slicing below is by byte, so non-ASCII text would panic.
+    if s.len() % 2 != 0 || !s.is_ascii() {
+        return Err("not a hex string".into());
     }
     (0..s.len())
         .step_by(2)
@@ -135,10 +172,30 @@ mod tests {
     }
 
     #[test]
-    fn verify_passphrase() {
+    fn check_passphrase() {
         let salt = new_salt();
-        let raw = derive_key("correct horse", &salt);
-        assert!(verify("correct horse", &salt, &raw));
-        assert!(!verify("wrong horse", &salt, &raw));
+        let keys = VaultKeys::derive("correct horse", &salt);
+        assert_eq!(keys.check(&keys.verifier), Some(Verified::Current));
+        assert_eq!(keys.check(&derive_key("correct horse", &salt)), Some(Verified::Legacy));
+        assert_eq!(VaultKeys::derive("wrong horse", &salt).check(&keys.verifier), None);
+        assert_eq!(keys.check(&[]), None);
+    }
+
+    #[test]
+    fn stored_verifier_does_not_give_the_key() {
+        let keys = VaultKeys::derive("correct horse", &new_salt());
+        let ct = keys.crypto.encrypt("secret").unwrap();
+        assert!(Crypto::new(keys.verifier).decrypt(&ct).is_err());
+        assert!(Crypto::new(expand(&keys.verifier, KEY_INFO)).decrypt(&ct).is_err());
+    }
+
+    #[test]
+    fn ordinary_text_is_not_ciphertext() {
+        let c = Crypto::new([7u8; 32]);
+        assert!(looks_encrypted(&c.encrypt("x").unwrap()));
+        for text in ["", "note: hi", "你好: hi", "I\u{2019}d try this: one", "ab:cd", "12:30"] {
+            assert!(!looks_encrypted(text), "{text}");
+            assert!(c.decrypt(text).is_err(), "{text}");
+        }
     }
 }

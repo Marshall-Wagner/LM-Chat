@@ -1,6 +1,5 @@
 node_modules
 dist
-.ai-code-buddy
 
 # logs
 npm-debug.log*
@@ -13,6 +12,6 @@ src-tauri/target
 .DS_Store
 Thumbs.db
 
-# local data (encrypted DB lives here at runtime)
+# local databases
 *.db-wal
 *.db-shm

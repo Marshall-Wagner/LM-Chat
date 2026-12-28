@@ -11,10 +11,7 @@ interface State {
   info: string;
 }
 
-/**
- * Catches render/lifecycle errors in its subtree and shows a readable error
- * card instead of letting React unmount the whole root (black screen).
- */
+/** Shows an error card when a child fails to render, instead of a blank window. */
 export default class ErrorBoundary extends Component<Props, State> {
   state: State = { error: null, info: '' };
 
@@ -24,7 +21,6 @@ export default class ErrorBoundary extends Component<Props, State> {
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     const infoStr = info.componentStack ?? '';
-    // eslint-disable-next-line no-console
     console.error('[ErrorBoundary]', this.props.name ?? 'root', error, infoStr);
     this.setState({ error, info: infoStr });
   }
@@ -43,7 +39,6 @@ export default class ErrorBoundary extends Component<Props, State> {
           background: 'var(--panel)', border: '1px solid var(--border)',
           borderRadius: 10, padding: 20, maxWidth: 640, margin: '40px auto',
         }}>
-          <div style={{ fontSize: 28, marginBottom: 8 }}>💥</div>
           <h2 style={{ margin: '0 0 8px', fontSize: 16 }}>
             {this.props.name ? `Something broke in ${this.props.name}` : 'Something broke'}
           </h2>

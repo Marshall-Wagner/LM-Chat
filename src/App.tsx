@@ -1,142 +1,226 @@
-import { useCallback, useEffect, useState } from 'react';
+import { ReactNode, useCallback, useEffect, useState } from 'react';
 import ChatView from './components/ChatView';
 import SettingsView from './components/SettingsView';
+import TranslateView from './components/TranslateView';
 import LockScreen from './components/LockScreen';
 import { ToastStack, useToasts } from './components/Toasts';
 import ErrorBoundary from './components/ErrorBoundary';
-import { ConversationRow, ProviderRow, addConversation, deleteConversation, listConversations, listProviders, vault_status } from './lib/api';
+import {
+  ConversationRow,
+  Mode,
+  PersonaRow,
+  ProviderRow,
+  ToolInfo,
+  addConversation,
+  deleteConversation,
+  listConversations,
+  listPersonas,
+  listProviders,
+  listTools,
+  vault_status,
+} from './lib/api';
+import { AGENTS, ASSISTANTS, toPersona } from './lib/presets';
+import { useRuns } from './lib/runs';
 
-type View = 'chat' | 'settings';
+type View = Mode | 'translate' | 'settings';
+
+const icon = (path: ReactNode) => (
+  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    {path}
+  </svg>
+);
+
+const SECTIONS: { id: View; label: string; icon: ReactNode }[] = [
+  { id: 'chat', label: 'Chat', icon: icon(<path d="M4 5h16v11H9l-5 4z" />) },
+  { id: 'translate', label: 'Translate', icon: icon(<><path d="M3 6h10M8 4v2M11 6c-1 4-4 7-7 8M5.5 9c1 2.5 3.5 4.5 6 5" /><path d="m12 20 4-9 4 9M13.4 17h5.2" /></>) },
+  { id: 'agent', label: 'Agents', icon: icon(<><path d="M5 19 15 9" /><path d="M17 3v4M15 5h4M7 5v3M5.5 6.5h3M19 12v3M17.5 13.5h3" /></>) },
+  { id: 'settings', label: 'Settings', icon: icon(<><path d="M4 7h9M17 7h3M4 17h3M11 17h9" /><circle cx="15" cy="7" r="2" /><circle cx="9" cy="17" r="2" /></>) },
+];
+
+const TEXT = {
+  chat: {
+    heading: 'Chats',
+    title: 'New chat',
+    none: 'No chats yet. Click + New to start one.',
+    hint: 'Click + New to start a chat, or open Settings to add a provider.',
+  },
+  agent: {
+    heading: 'Agents',
+    title: 'New task',
+    none: 'No tasks yet. Click + New to start one.',
+    hint: 'Click + New to give an agent a task.',
+  },
+};
 
 export default function App() {
   const [providers, setProviders] = useState<ProviderRow[]>([]);
   const [conversations, setConversations] = useState<ConversationRow[]>([]);
-  const [activeId, setActiveId] = useState<number | null>(null);
+  const [personas, setPersonas] = useState<PersonaRow[]>([]);
+  const [tools, setTools] = useState<ToolInfo[]>([]);
+  const [open, setOpen] = useState<Record<Mode, number | null>>({ chat: null, agent: null });
   const [view, setView] = useState<View>('chat');
-  const [vaultEnabled, setVaultEnabled] = useState(false);
-  const [unlocked, setUnlocked] = useState(true);
+  const [translatorUsed, setTranslatorUsed] = useState(false);
+  // null until we know whether a passphrase is needed
+  const [locked, setLocked] = useState<boolean | null>(null);
 
   const { toasts, push, dismiss } = useToasts();
   const onToast = useCallback(
     (kind: 'info' | 'ok' | 'warn' | 'err', text: string) => push(kind, text),
     [push]
   );
+  const { runs, messages, load: loadMessages, start, answer } = useRuns(onToast);
 
-  const refreshProviders = useCallback(async () => {
-    try {
-      setProviders(await listProviders());
-    } catch (e) {
-      onToast('err', String(e));
-    }
-  }, []);
-
-  const refreshConversations = useCallback(async () => {
-    try {
-      setConversations(await listConversations());
-    } catch (e) {
-      onToast('err', String(e));
-    }
-  }, []);
+  const load = useCallback(
+    async <T,>(list: () => Promise<T>, set: (rows: T) => void) => {
+      try {
+        set(await list());
+      } catch (e) {
+        onToast('err', String(e));
+      }
+    },
+    [onToast]
+  );
+  const refreshProviders = useCallback(() => load(listProviders, setProviders), [load]);
+  const refreshConversations = useCallback(() => load(listConversations, setConversations), [load]);
+  const refreshPersonas = useCallback(() => load(listPersonas, setPersonas), [load]);
 
   useEffect(() => {
-    vault_status().then((s) => {
-      setVaultEnabled(s.enabled);
-      setUnlocked(!s.enabled || s.unlocked);
-    });
+    load(vault_status, (s) => setLocked(s.enabled && !s.unlocked));
+    load(listTools, setTools);
+  }, [load]);
+
+  useEffect(() => {
+    if (locked !== false) return;
     refreshProviders();
     refreshConversations();
-  }, [refreshProviders, refreshConversations]);
+    refreshPersonas();
+  }, [locked, refreshProviders, refreshConversations, refreshPersonas]);
 
-  const newChat = async () => {
+  if (locked === null) return <ToastStack toasts={toasts} onDismiss={dismiss} />;
+  if (locked) {
+    return (
+      <LockScreen
+        onUnlock={(notice) => {
+          setLocked(false);
+          if (notice) push('warn', notice, 0); // stays until dismissed
+        }}
+      />
+    );
+  }
+
+  const mode: Mode = view === 'agent' ? 'agent' : 'chat';
+  const text = TEXT[mode];
+  const builtIn = mode === 'agent' ? AGENTS : ASSISTANTS;
+  const listed = conversations.filter((c) => c.kind === mode);
+  const active = listed.find((c) => c.id === open[mode]) ?? null;
+  const select = (id: number | null) => setOpen((o) => ({ ...o, [mode]: id }));
+
+  const show = (id: View) => {
+    setView(id);
+    if (id === 'translate') setTranslatorUsed(true);
+  };
+
+  const create = async () => {
     try {
-      const id = await addConversation('New chat', '');
+      const id = await addConversation(text.title, builtIn[0].systemPrompt, mode);
       await refreshConversations();
-      setActiveId(id);
-      setView('chat');
+      select(id);
     } catch (e) {
       onToast('err', String(e));
     }
   };
 
-  const removeChat = async (c: ConversationRow) => {
-    if (!confirm(`Delete "${c.title}"? Its encrypted messages will be removed.`)) return;
+  const remove = async (c: ConversationRow) => {
+    if (!confirm(`Delete "${c.title}"? Its messages will be removed.`)) return;
     try {
       await deleteConversation(c.id);
       setConversations((cs) => cs.filter((x) => x.id !== c.id));
-      if (activeId === c.id) setActiveId(null);
+      if (active?.id === c.id) select(null);
     } catch (e) {
       onToast('err', String(e));
     }
   };
 
-  const active = conversations.find((c) => c.id === activeId) ?? null;
-
-  if (vaultEnabled && !unlocked) {
-    return <LockScreen onUnlock={() => setUnlocked(true)} />;
-  }
-
   return (
     <div className="app-shell">
-      <aside className="sidebar">
-        <div className="sidebar-header">
-          <span>🤖 LM Chat</span>
-          <button className="small primary" onClick={newChat} title="New chat">+ New</button>
-        </div>
-
-        <div className="conv-list">
-          {conversations.length === 0 && (
-            <div style={{ color: 'var(--muted)', padding: 12, fontSize: 13 }}>
-              No chats yet. Click “+ New” to start one.
-            </div>
-          )}
-          {conversations.map((c) => (
-            <div
-              key={c.id}
-              className={`conv-item ${activeId === c.id && view === 'chat' ? 'active' : ''}`}
-              onClick={() => { setActiveId(c.id); setView('chat'); }}
-            >
-              <span className="title">{c.title}</span>
-              <button
-                className="small danger"
-                style={{ padding: '2px 6px', fontSize: 11 }}
-                onClick={(e) => { e.stopPropagation(); removeChat(c); }}
-                title="Delete chat"
-              >
-                ✕
-              </button>
-            </div>
-          ))}
-        </div>
-
-        <div className="sidebar-footer">
-          <button
-            style={{ flex: 1, ...(view === 'settings' ? { borderColor: 'var(--accent)' } : {}) }}
-            onClick={() => setView(view === 'settings' ? 'chat' : 'settings')}
-          >
-            ⚙️ Settings
+      <nav className="rail">
+        {SECTIONS.map((s) => (
+          <button key={s.id} className={view === s.id ? 'active' : ''} aria-current={view === s.id} onClick={() => show(s.id)}>
+            {s.icon}
+            <span>{s.label}</span>
+            {s.id === 'agent' && view !== 'agent' && Object.values(runs).some((r) => r.approval) && (
+              <span className="waiting-dot" title="An agent is waiting for your approval" />
+            )}
           </button>
-        </div>
-      </aside>
+        ))}
+      </nav>
 
-      <main className="main">
-        {view === 'settings' || !active ? (
-          view === 'settings' ? (
-            <ErrorBoundary name="Settings">
-              <SettingsView onToast={onToast} />
+      {(view === 'chat' || view === 'agent') && (
+        <aside className="sidebar">
+          <div className="sidebar-header">
+            <span>{text.heading}</span>
+            <button className="small primary" onClick={create}>+ New</button>
+          </div>
+          <div className="conv-list">
+            {listed.length === 0 && <div style={{ color: 'var(--muted)', padding: 12, fontSize: 13 }}>{text.none}</div>}
+            {listed.map((c) => (
+              <div key={c.id} className={`conv-item ${active?.id === c.id ? 'active' : ''}`} onClick={() => select(c.id)}>
+                <span className="title">{c.title}</span>
+                {runs[c.id] && active?.id !== c.id && (
+                  <span
+                    className={runs[c.id].approval ? 'waiting-dot' : 'pending-dot'}
+                    title={runs[c.id].approval ? 'Waiting for your approval' : 'Working'}
+                  />
+                )}
+                <button
+                  className="small danger"
+                  style={{ padding: '2px 6px', fontSize: 11 }}
+                  onClick={(e) => { e.stopPropagation(); remove(c); }}
+                  title="Delete"
+                >
+                  ✕
+                </button>
+              </div>
+            ))}
+          </div>
+        </aside>
+      )}
+
+      {translatorUsed && (
+        <ErrorBoundary name="Translate">
+          <TranslateView hidden={view !== 'translate'} providers={providers} onToast={onToast} />
+        </ErrorBoundary>
+      )}
+
+      {view !== 'translate' && (
+        <main className="main">
+          {view === 'settings' ? (
+            <ErrorBoundary name="Settings" key="settings">
+              <SettingsView providers={providers} refreshProviders={refreshProviders} onToast={onToast} />
+            </ErrorBoundary>
+          ) : active ? (
+            <ErrorBoundary name={text.heading} key={active.id}>
+              <ChatView
+                mode={mode}
+                conversation={active}
+                messages={messages}
+                run={runs[active.id]}
+                onLoad={loadMessages}
+                onStart={start}
+                onAnswer={answer}
+                providers={providers}
+                personas={[...builtIn, ...personas.filter((p) => p.kind === mode).map(toPersona)]}
+                tools={tools}
+                refreshPersonas={refreshPersonas}
+                onChange={(patch) => setConversations((cs) => cs.map((c) => (c.id === active.id ? { ...c, ...patch } : c)))}
+                onToast={onToast}
+              />
             </ErrorBoundary>
           ) : (
-            <div className="empty-state">
-              <div style={{ fontSize: 40 }}>🔐</div>
-              <div><strong>LM Chat</strong> — private, encrypted AI chats with LM Studio &amp; friends.</div>
-              <div style={{ fontSize: 13 }}>Click “+ New” to start a chat, or open Settings to add a provider.</div>
-            </div>
-          )
-        ) : (
-          <ErrorBoundary name="Chat" key={active.id}>
-            <ChatView conversation={active} providers={providers} onToast={onToast} />
-          </ErrorBoundary>
-        )}
-      </main>
+            <div className="empty-state">{text.hint}</div>
+          )}
+        </main>
+      )}
 
       <ToastStack toasts={toasts} onDismiss={dismiss} />
     </div>

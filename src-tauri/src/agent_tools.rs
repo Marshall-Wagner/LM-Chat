@@ -1,251 +1,349 @@
-// Agent mode v1: local photo-editing tools driven by tool calls.
-// Each tool takes a base64 PNG/JPEG input and returns edited image bytes (base64).
+// Image editing tools an agent can call. They work on a copy in memory; no file
+// is touched.
 
-use base64::Engine;
-use image::{imageops, DynamicImage, ImageFormat};
+use ab_glyph::{point, Font, FontVec, PxScale, ScaleFont};
+use image::{imageops, DynamicImage, GenericImageView, Rgba, RgbaImage};
 use serde_json::{json, Value};
 
-/// JSON schema for the tools exposed to the model.
-pub fn tool_schemas() -> Value {
-    json!([
-        {
-            "type": "function",
-            "function": {
-                "name": "resize_image",
-                "description": "Resize an image to new dimensions.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "width": { "type": "integer" },
-                        "height": { "type": "integer" }
-                    },
-                    "required": ["width", "height"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "rotate_image",
-                "description": "Rotate an image by degrees (90, 180, 270).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "degrees": { "type": "integer" }
-                    },
-                    "required": ["degrees"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "flip_image",
-                "description": "Flip an image horizontally or vertically.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "horizontal": { "type": "boolean" },
-                        "vertical": { "type": "boolean" }
-                    }
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "grayscale_image",
-                "description": "Convert an image to grayscale.",
-                "parameters": { "type": "object", "properties": {} }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sepia_image",
-                "description": "Apply a sepia tone to an image.",
-                "parameters": { "type": "object", "properties": {} }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "invert_image",
-                "description": "Invert the colors of an image (negative).",
-                "parameters": { "type": "object", "properties": {} }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "adjust_brightness",
-                "description": "Adjust brightness. amount in -100..100.",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "amount": { "type": "integer" } },
-                    "required": ["amount"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "adjust_contrast",
-                "description": "Adjust contrast. amount in -100..100.",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "amount": { "type": "integer" } },
-                    "required": ["amount"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "adjust_saturation",
-                "description": "Adjust saturation. amount in -100..100.",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "amount": { "type": "integer" } },
-                    "required": ["amount"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "crop_image",
-                "description": "Crop an image. x,y = top-left corner; width,height in pixels.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "x": { "type": "integer" },
-                        "y": { "type": "integer" },
-                        "width": { "type": "integer" },
-                        "height": { "type": "integer" }
-                    },
-                    "required": ["x", "y", "width", "height"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "watermark_image",
-                "description": "Add a text watermark at the bottom-right corner.",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "text": { "type": "string" } },
-                    "required": ["text"]
-                }
-            }
+const MAX_SIDE: f64 = 10_000.0;
+
+/// (name, JSON type, description, required)
+pub type Param = (&'static str, &'static str, &'static str, bool);
+
+pub struct Tool {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub params: &'static [Param],
+}
+
+const X: Param = ("x", "integer", "Left edge in pixels", true);
+const Y: Param = ("y", "integer", "Top edge in pixels", true);
+const WIDTH: Param = ("width", "integer", "Width in pixels", true);
+const HEIGHT: Param = ("height", "integer", "Height in pixels", true);
+const COLOR: Param = ("color", "string", "Color name or #rrggbb", false);
+const AMOUNT: Param = ("amount", "integer", "From -100 to 100", true);
+
+pub const TOOLS: [Tool; 14] = [
+    Tool { name: "crop_image", label: "Crop", description: "Keep only this area of the image.", params: &[X, Y, WIDTH, HEIGHT] },
+    Tool { name: "resize_image", label: "Resize", description: "Resize the image. Leave out one side to keep the proportions.",
+        params: &[("width", "integer", "New width in pixels", false), ("height", "integer", "New height in pixels", false)] },
+    Tool { name: "hide_area", label: "Hide area", description: "Cover an area with a solid block. Use this for private information.", params: &[X, Y, WIDTH, HEIGHT, COLOR] },
+    Tool { name: "blur_area", label: "Blur area", description: "Blur an area. Blurred text can sometimes be recovered, so use hide_area for private information.", params: &[X, Y, WIDTH, HEIGHT] },
+    Tool { name: "draw_box", label: "Draw box", description: "Draw an outline around an area to point it out.", params: &[X, Y, WIDTH, HEIGHT, COLOR] },
+    Tool { name: "add_text", label: "Add text", description: "Write text on the image. x and y are its top-left corner.",
+        params: &[X, Y, ("text", "string", "Text to write", true), ("size", "integer", "Text height in pixels", false), COLOR] },
+    Tool { name: "rotate_image", label: "Rotate", description: "Rotate clockwise.", params: &[("degrees", "integer", "90, 180 or 270", true)] },
+    Tool { name: "flip_image", label: "Flip", description: "Mirror the image.",
+        params: &[("horizontal", "boolean", "Swap left and right", false), ("vertical", "boolean", "Swap top and bottom", false)] },
+    Tool { name: "adjust_brightness", label: "Brightness", description: "Make the image brighter or darker.", params: &[AMOUNT] },
+    Tool { name: "adjust_contrast", label: "Contrast", description: "Raise or lower the contrast.", params: &[AMOUNT] },
+    Tool { name: "adjust_saturation", label: "Saturation", description: "Make colors stronger or weaker.", params: &[AMOUNT] },
+    Tool { name: "grayscale_image", label: "Grayscale", description: "Remove all color.", params: &[] },
+    Tool { name: "sepia_image", label: "Sepia", description: "Apply a sepia tone.", params: &[] },
+    Tool { name: "invert_image", label: "Invert", description: "Invert the colors.", params: &[] },
+];
+
+/// Tool definitions for the API. None if there are none.
+pub fn schemas<'a>(tools: impl Iterator<Item = &'a Tool>) -> Option<Value> {
+    let tools: Vec<Value> = tools
+        .map(|t| {
+            let props: serde_json::Map<_, _> =
+                t.params.iter().map(|(n, ty, d, _)| (n.to_string(), json!({ "type": ty, "description": d }))).collect();
+            let required: Vec<_> = t.params.iter().filter(|p| p.3).map(|p| p.0).collect();
+            json!({ "type": "function", "function": {
+                "name": t.name,
+                "description": t.description,
+                "parameters": { "type": "object", "properties": props, "required": required },
+            }})
+        })
+        .collect();
+    (!tools.is_empty()).then(|| Value::Array(tools))
+}
+
+/// Run a tool. Returns the new image and what was done, in words.
+pub fn run(name: &str, args: &Value, img: &DynamicImage) -> Result<(DynamicImage, String), String> {
+    let (iw, ih) = img.dimensions();
+    Ok(match name {
+        "crop_image" => {
+            let a = area(args, img)?;
+            (img.crop_imm(a.x, a.y, a.w, a.h), format!("Cropped to {} x {}", a.w, a.h))
         }
-    ])
-}
-
-fn decode(b64: &str) -> Result<DynamicImage, String> {
-    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| e.to_string())?;
-    image::load_from_memory(&bytes).map_err(|e| e.to_string())
-}
-
-fn encode(img: &DynamicImage) -> Result<String, String> {
-    let mut buf = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut buf, ImageFormat::Png).map_err(|e| e.to_string())?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(buf.into_inner()))
-}
-
-/// Execute a tool call. `image_b64` is the current working image (base64 PNG/JPEG).
-pub fn execute(name: &str, args: &Value, image_b64: &str) -> Result<String, String> {
-    let mut img = decode(image_b64)?;
-
-    match name {
         "resize_image" => {
-            let w = args["width"].as_u64().ok_or("missing width")? as u32;
-            let h = args["height"].as_u64().ok_or("missing height")? as u32;
-            img = img.resize_exact(w, h, imageops::FilterType::Lanczos3);
-        }
-        "rotate_image" => {
-            let d = args["degrees"].as_i64().unwrap_or(90);
-            img = match ((d % 360) + 360) % 360 {
-                90 => img.rotate90(),
-                180 => img.rotate180(),
-                270 => img.rotate270(),
-                _ => img,
+            let (w, h) = match (num(args, "width"), num(args, "height")) {
+                (Ok(w), Ok(h)) => (w, h),
+                (Ok(w), Err(_)) => (w, w * ih as f64 / iw as f64),
+                (Err(_), Ok(h)) => (h * iw as f64 / ih as f64, h),
+                (Err(e), Err(_)) => return Err(e),
             };
+            let (w, h) = (w.round(), h.round());
+            if w < 1.0 || h < 1.0 || w > MAX_SIDE || h > MAX_SIDE {
+                return Err(format!("Each side must be between 1 and {MAX_SIDE} pixels."));
+            }
+            (img.resize_exact(w as u32, h as u32, imageops::FilterType::Lanczos3), format!("Resized to {w} x {h}"))
         }
+        "hide_area" => {
+            let a = area(args, img)?;
+            let color = color(args, "black")?;
+            let mut out = img.to_rgba8();
+            a.fill(&mut out, color);
+            (out.into(), format!("Covered an area of {} x {}", a.w, a.h))
+        }
+        "blur_area" => {
+            let a = area(args, img)?;
+            let mut out = img.to_rgba8();
+            let part = imageops::crop_imm(&out, a.x, a.y, a.w, a.h).to_image();
+            let blurred = imageops::fast_blur(&part, (a.w.min(a.h) as f32 / 8.0).clamp(4.0, 30.0));
+            imageops::replace(&mut out, &blurred, a.x as i64, a.y as i64);
+            (out.into(), format!("Blurred an area of {} x {}", a.w, a.h))
+        }
+        "draw_box" => {
+            let a = area(args, img)?;
+            let color = color(args, "red")?;
+            let line = (iw.min(ih) / 200).max(3).min(a.w).min(a.h);
+            let mut out = img.to_rgba8();
+            for side in [
+                Area { h: line, ..a },
+                Area { y: a.y + a.h - line, h: line, ..a },
+                Area { w: line, ..a },
+                Area { x: a.x + a.w - line, w: line, ..a },
+            ] {
+                side.fill(&mut out, color);
+            }
+            (out.into(), format!("Drew a box of {} x {}", a.w, a.h))
+        }
+        "add_text" => {
+            let text = args["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).ok_or("text is missing")?;
+            let (x, y) = (num(args, "x")?, num(args, "y")?);
+            if x < 0.0 || y < 0.0 || x >= iw as f64 || y >= ih as f64 {
+                return Err(outside(img));
+            }
+            let size = num(args, "size").unwrap_or((ih as f64 / 25.0).max(16.0)).clamp(6.0, 1000.0);
+            let mut out = img.to_rgba8();
+            draw_text(&mut out, &load_font()?, text, (x as f32, y as f32), size as f32, color(args, "red")?);
+            (out.into(), format!("Added the text \"{text}\""))
+        }
+        "rotate_image" => match (num(args, "degrees")? as i64).rem_euclid(360) {
+            90 => (img.rotate90(), "Rotated 90 degrees".into()),
+            180 => (img.rotate180(), "Rotated 180 degrees".into()),
+            270 => (img.rotate270(), "Rotated 270 degrees".into()),
+            _ => return Err("degrees must be 90, 180 or 270".into()),
+        },
         "flip_image" => {
-            let h = args["horizontal"].as_bool().unwrap_or(false);
-            let v = args["vertical"].as_bool().unwrap_or(false);
-            if h && v {
-                img = img.fliph().flipv();
-            } else if h {
-                img = img.fliph();
-            } else if v {
-                img = img.flipv();
+            let flag = |key: &str| args[key].as_bool().unwrap_or(false);
+            match (flag("horizontal"), flag("vertical")) {
+                (true, true) => (img.rotate180(), "Flipped both ways".into()),
+                (true, false) => (img.fliph(), "Flipped left to right".into()),
+                (false, true) => (img.flipv(), "Flipped top to bottom".into()),
+                (false, false) => return Err("set horizontal or vertical to true".into()),
             }
-        }
-        "grayscale_image" => img = DynamicImage::ImageLuma8(img.to_luma8()),
-        "sepia_image" => {
-            let rgba = img.to_rgba8();
-            use image::Rgba;
-            let mut sepia_img = rgba.clone();
-            for p in sepia_img.pixels_mut() {
-                let g = (0.299 * p.0[0] as f32 + 0.587 * p.0[1] as f32 + 0.114 * p.0[2] as f32) / 255.0;
-                let r = (g * 1.07 + 0.02).min(1.0);
-                let gr = (g * 0.74 + 0.05).min(1.0);
-                let b = (g * 0.43 + 0.02).min(1.0);
-                *p = Rgba([(r * 255.0) as u8, (gr * 255.0) as u8, (b * 255.0) as u8, p.0[3]]);
-            }
-            img = DynamicImage::ImageRgba8(sepia_img);
-        }
-        "invert_image" => {
-            let rgba = img.to_rgba8();
-            use image::Rgba;
-            let mut inv = rgba.clone();
-            for p in inv.pixels_mut() {
-                *p = Rgba([255 - p.0[0], 255 - p.0[1], 255 - p.0[2], p.0[3]]);
-            }
-            img = DynamicImage::ImageRgba8(inv);
         }
         "adjust_brightness" => {
-            let a = args["amount"].as_f64().unwrap_or(0.0) as i32;
-            img = DynamicImage::ImageRgba8(image::imageops::colorops::brighten(&img.to_rgba8(), a));
+            let a = amount(args)?;
+            (map_rgb(img, |c| c.map(|v| v + a)), format!("Changed brightness by {a}"))
         }
         "adjust_contrast" => {
-            let a = args["contrast"].as_f64().or(args["amount"].as_f64()).unwrap_or(0.0) as f32;
-            img = DynamicImage::ImageRgba8(image::imageops::colorops::contrast(&img.to_rgba8(), a));
+            let a = amount(args)?;
+            let factor = ((100.0 + a) / 100.0).powi(2);
+            (map_rgb(img, |c| c.map(|v| (v - 127.5) * factor + 127.5)), format!("Changed contrast by {a}"))
         }
         "adjust_saturation" => {
-            let a = args["saturation"].as_f64().or(args["amount"].as_f64()).unwrap_or(0.0) as i32;
-            img = DynamicImage::ImageRgba8(image::imageops::colorops::huerotate(&img.to_rgba8(), a));
+            let a = amount(args)?;
+            let mix = |c: [f32; 3]| c.map(|v| gray(c) + (v - gray(c)) * (1.0 + a / 100.0));
+            (map_rgb(img, mix), format!("Changed saturation by {a}"))
         }
-        "crop_image" => {
-            let x = args["x"].as_u64().ok_or("missing x")? as u32;
-            let y = args["y"].as_u64().ok_or("missing y")? as u32;
-            let w = args["width"].as_u64().ok_or("missing width")? as u32;
-            let h = args["height"].as_u64().ok_or("missing height")? as u32;
-            img = DynamicImage::ImageRgba8(image::imageops::crop_imm(&img, x, y, w, h).to_image());
+        "grayscale_image" => (map_rgb(img, |c| [gray(c); 3]), "Converted to grayscale".into()),
+        "sepia_image" => {
+            let tone = |c| [gray(c) * 1.07 + 5.0, gray(c) * 0.74 + 13.0, gray(c) * 0.43 + 5.0];
+            (map_rgb(img, tone), "Applied a sepia tone".into())
         }
-        "watermark_image" => {
-            let text = args["text"].as_str().unwrap_or("LM Chat").to_string();
-            // Simple watermark: draw a semi-transparent box + text using the default font.
-            use image::{Rgba, RgbaImage};
-            let rgba = img.to_rgba8();
-            let (w, h) = (rgba.width(), rgba.height());
-            // Translucent box at bottom-right (font rendering deferred to v2).
-            let mut out = RgbaImage::new(w, h);
-            imageops::overlay(&mut out, &rgba, 0, 0);
-            let bw = (text.chars().count() as u32 * 8 + 20).min(w);
-            for dy in 0..30u32 {
-                for dx in 0..bw {
-                    let p = out.get_pixel_mut(w.saturating_sub(dx + 10), h.saturating_sub(dy + 10));
-                    *p = Rgba([0, 0, 0, 120]);
-                }
+        "invert_image" => (map_rgb(img, |c| c.map(|v| 255.0 - v)), "Inverted the colors".into()),
+        other => return Err(format!("There is no tool called {other}.")),
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Area {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+impl Area {
+    fn fill(&self, img: &mut RgbaImage, color: Rgba<u8>) {
+        for y in self.y..self.y + self.h {
+            for x in self.x..self.x + self.w {
+                img.put_pixel(x, y, color);
             }
-            img = DynamicImage::ImageRgba8(out);
         }
-        other => return Err(format!("unknown tool: {}", other)),
+    }
+}
+
+/// The requested area, cut off at the edges of the image.
+fn area(args: &Value, img: &DynamicImage) -> Result<Area, String> {
+    let (iw, ih) = (img.width() as f64, img.height() as f64);
+    let (x, y) = (num(args, "x")?, num(args, "y")?);
+    let (right, bottom) = ((x + num(args, "width")?).min(iw), (y + num(args, "height")?).min(ih));
+    let (x, y) = (x.max(0.0).floor(), y.max(0.0).floor());
+    if right - x < 1.0 || bottom - y < 1.0 {
+        return Err(outside(img));
+    }
+    Ok(Area { x: x as u32, y: y as u32, w: (right - x) as u32, h: (bottom - y) as u32 })
+}
+
+fn outside(img: &DynamicImage) -> String {
+    format!("That is outside the image, which is {} x {} pixels.", img.width(), img.height())
+}
+
+/// Models sometimes send numbers as strings.
+pub fn num(args: &Value, key: &str) -> Result<f64, String> {
+    let v = &args[key];
+    v.as_f64()
+        .or_else(|| v.as_str()?.trim().parse().ok())
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| format!("{key} must be a number"))
+}
+
+fn amount(args: &Value) -> Result<f32, String> {
+    Ok(num(args, "amount")?.clamp(-100.0, 100.0) as f32)
+}
+
+fn color(args: &Value, default: &str) -> Result<Rgba<u8>, String> {
+    let name = args["color"].as_str().map(|c| c.trim().to_lowercase()).filter(|c| !c.is_empty());
+    let name = name.as_deref().unwrap_or(default);
+    let rgb = match name {
+        "black" => 0x000000,
+        "white" => 0xffffff,
+        "gray" | "grey" => 0x808080,
+        "red" => 0xe5262b,
+        "orange" => 0xff8c00,
+        "yellow" => 0xffd400,
+        "green" => 0x1fa84a,
+        "blue" => 0x1e6fff,
+        "purple" => 0x8e44ec,
+        "pink" => 0xff5fa2,
+        hex => hex
+            .strip_prefix('#')
+            .filter(|h| h.len() == 6)
+            .and_then(|h| u32::from_str_radix(h, 16).ok())
+            .ok_or_else(|| format!("Unknown color: {hex}. Use a basic color name or #rrggbb."))?,
+    };
+    let [_, r, g, b] = rgb.to_be_bytes();
+    Ok(Rgba([r, g, b, 255]))
+}
+
+fn gray([r, g, b]: [f32; 3]) -> f32 {
+    0.299 * r + 0.587 * g + 0.114 * b
+}
+
+/// Change the colors and leave transparency alone.
+fn map_rgb(img: &DynamicImage, f: impl Fn([f32; 3]) -> [f32; 3]) -> DynamicImage {
+    let mut out = img.to_rgba8();
+    for p in out.pixels_mut() {
+        let [r, g, b, a] = p.0;
+        let [r, g, b] = f([r as f32, g as f32, b as f32]).map(|v| v.round().clamp(0.0, 255.0) as u8);
+        p.0 = [r, g, b, a];
+    }
+    out.into()
+}
+
+fn load_font() -> Result<FontVec, String> {
+    let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    ["segoeui.ttf", "arial.ttf"]
+        .iter()
+        .find_map(|file| FontVec::try_from_vec(std::fs::read(format!("{dir}\\Fonts\\{file}")).ok()?).ok())
+        .ok_or_else(|| "No font was found on this computer.".into())
+}
+
+fn draw_text(img: &mut RgbaImage, font: &FontVec, text: &str, (x, y): (f32, f32), size: f32, color: Rgba<u8>) {
+    let scaled = font.as_scaled(PxScale::from(size));
+    let mut baseline = y + scaled.ascent();
+    for line in text.lines() {
+        let mut pen = x;
+        for ch in line.chars() {
+            let id = font.glyph_id(ch);
+            let glyph = id.with_scale_and_position(size, point(pen, baseline));
+            pen += scaled.h_advance(id);
+            let Some(outline) = font.outline_glyph(glyph) else { continue };
+            let origin = outline.px_bounds().min;
+            outline.draw(|gx, gy, cover| {
+                let (px, py) = (origin.x as i64 + gx as i64, origin.y as i64 + gy as i64);
+                if px < 0 || py < 0 || px >= img.width() as i64 || py >= img.height() as i64 {
+                    return;
+                }
+                let pixel = img.get_pixel_mut(px as u32, py as u32);
+                for i in 0..4 {
+                    pixel.0[i] = (pixel.0[i] as f32 + (color.0[i] as f32 - pixel.0[i] as f32) * cover.min(1.0)).round() as u8;
+                }
+            });
+        }
+        baseline += scaled.height() + scaled.line_gap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RED: Rgba<u8> = Rgba([200, 40, 40, 255]);
+
+    fn picture() -> DynamicImage {
+        RgbaImage::from_pixel(100, 60, RED).into()
     }
 
-    encode(&img)
+    fn edit(name: &str, args: Value) -> RgbaImage {
+        run(name, &args, &picture()).unwrap().0.to_rgba8()
+    }
+
+    #[test]
+    fn areas_are_limited_to_the_image() {
+        assert_eq!(edit("crop_image", json!({ "x": 80, "y": 50, "width": 500, "height": 500 })).dimensions(), (20, 10));
+        assert_eq!(edit("crop_image", json!({ "x": "-5", "y": 0, "width": "15", "height": 10.0 })).dimensions(), (10, 10));
+        assert!(run("crop_image", &json!({ "x": 100, "y": 0, "width": 5, "height": 5 }), &picture()).is_err());
+        assert!(run("crop_image", &json!({ "x": 0 }), &picture()).is_err());
+    }
+
+    #[test]
+    fn resize_keeps_proportions_and_has_a_limit() {
+        assert_eq!(edit("resize_image", json!({ "width": 50 })).dimensions(), (50, 30));
+        for bad in [json!({ "width": 0, "height": 5 }), json!({ "width": 1_000_000, "height": 1_000_000 }), json!({})] {
+            assert!(run("resize_image", &bad, &picture()).is_err());
+        }
+    }
+
+    #[test]
+    fn hide_and_box_change_the_right_pixels() {
+        let area = json!({ "x": 10, "y": 10, "width": 20, "height": 20 });
+        let hidden = edit("hide_area", area.clone());
+        assert_eq!((hidden.get_pixel(10, 10).0, hidden.get_pixel(29, 29).0), ([0, 0, 0, 255], [0, 0, 0, 255]));
+        assert_eq!((*hidden.get_pixel(9, 10), *hidden.get_pixel(30, 29)), (RED, RED));
+        let boxed = edit("draw_box", json!({ "x": 10, "y": 10, "width": 20, "height": 20, "color": "#0000ff" }));
+        assert_eq!(boxed.get_pixel(10, 10).0, [0, 0, 255, 255]);
+        assert_eq!(*boxed.get_pixel(20, 20), RED);
+    }
+
+    #[test]
+    fn text_is_drawn_inside_the_image() {
+        let img = edit("add_text", json!({ "x": 5, "y": 5, "text": "Hi", "size": 30, "color": "white" }));
+        assert!(img.enumerate_pixels().any(|(x, y, p)| x < 50 && y < 45 && p.0 == [255; 4]));
+        assert_eq!(*img.get_pixel(90, 50), RED);
+        edit("add_text", json!({ "x": 95, "y": 55, "text": "runs off the edge", "size": 40 }));
+    }
+
+    #[test]
+    fn colors() {
+        let p = *edit("adjust_saturation", json!({ "amount": -100 })).get_pixel(0, 0);
+        assert!(p.0[0] == p.0[1] && p.0[1] == p.0[2]);
+        assert_eq!(edit("adjust_contrast", json!({ "amount": -100 })).get_pixel(0, 0).0[3], 255);
+        assert_eq!(edit("invert_image", json!({})).get_pixel(0, 0).0, [55, 215, 215, 255]);
+        assert!(run("hide_area", &json!({ "x": 0, "y": 0, "width": 5, "height": 5, "color": "#zz" }), &picture()).is_err());
+    }
+
+    #[test]
+    fn tool_definitions() {
+        let offered = schemas(TOOLS.iter().take(1)).unwrap();
+        assert_eq!(offered[0]["function"]["parameters"]["required"], json!(["x", "y", "width", "height"]));
+        assert!(schemas([].iter()).is_none());
+    }
 }
