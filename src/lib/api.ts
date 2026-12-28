@@ -230,6 +230,9 @@ export const listTools = () => invoke<ToolInfo[]>('list_tools');
 /** Saves to the Pictures folder. Resolves to the path. */
 export const saveImage = (dataUrl: string) => invoke<string>('save_image', { dataUrl });
 
+/** Opens a web address in the user's browser. */
+export const openLink = (address: string) => invoke<void>('open_link', { address });
+
 // Messages
 
 export const listMessages = (conversationId: number) =>

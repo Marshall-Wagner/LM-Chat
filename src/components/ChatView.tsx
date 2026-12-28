@@ -17,6 +17,7 @@ import {
   detectContextSize,
   getSetting,
   modelPrice,
+  openLink,
   patchConversation,
   saveImage,
   setApproval,
@@ -437,6 +438,12 @@ export default function ChatView({
     });
   };
 
+  /** Links open in the browser, and only from here. */
+  const followLink = (target: EventTarget) => {
+    const address = (target as HTMLElement).closest<HTMLElement>('a[data-address]')?.dataset.address;
+    if (address) openLink(address).catch((e) => onToast('err', String(e)));
+  };
+
   const copyImage = async (url: string) => {
     try {
       const blob = await (await fetch(url)).blob();
@@ -610,7 +617,13 @@ export default function ChatView({
         </div>
       )}
 
-      <div className="messages" ref={scrollRef}>
+      <div
+        className="messages"
+        ref={scrollRef}
+        // Selecting the text of a link ends with a click as well, and a double-click is two.
+        onClick={(e) => e.detail < 2 && window.getSelection()?.isCollapsed !== false && followLink(e.target)}
+        onKeyDown={(e) => e.key === 'Enter' && !e.repeat && followLink(e.target)}
+      >
         {messages.length === 0 && (
           <div className="empty-state">
             <div>{mode === 'agent' ? usesFolder ? stage === 'plan' ? 'Say what you want done. You get a plan first, and nothing is changed.' : 'Say what you want done, or type / to see the commands.' : 'Paste a screenshot (Ctrl+V) or click Attach, then say what to change.' : 'Start the conversation.'}</div>
@@ -619,7 +632,7 @@ export default function ChatView({
         {messages.map((m, i) => (
           <div key={m.id} className={`msg ${m.role}`}>
             <div className="role-label">{m.role === 'user' ? 'You' : m.stage === 'plan' ? 'Plan' : 'Assistant'}</div>
-            <div className="msg-text"><MessageText content={m.content} fullWidth={m.role === 'assistant'} /></div>
+            <div className="msg-text"><MessageText content={m.content} style={m.role === 'assistant' ? 'reply' : 'typed'} agent={mode === 'agent'} /></div>
             {m.role === 'assistant' && (
               <div className="msg-footer">
                 {m.stage === 'plan' && usesFolder && !sending && i === messages.length - 1 && (
@@ -661,7 +674,7 @@ export default function ChatView({
         {run?.text && (
           <div className="assistant msg stream-cursor">
             <div className="role-label">Assistant</div>
-            <div className="msg-text"><MessageText content={run.text} fullWidth /></div>
+            <div className="msg-text"><MessageText content={run.text} style="reply" /></div>
           </div>
         )}
         {run?.approval ? (
@@ -766,7 +779,7 @@ function Pending({ run }: { run: Run }) {
 function Steps({ steps, children }: { steps: string[]; children?: ReactNode }) {
   return (
     <div className="msg assistant pending" role="status">
-      {steps.map((step, i) => <div key={i}><MessageText content={step} /></div>)}
+      {steps.map((step, i) => <div key={i}><MessageText content={step} style="plain" /></div>)}
       {children}
     </div>
   );

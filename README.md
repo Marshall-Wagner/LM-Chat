@@ -5,7 +5,8 @@ A desktop chat app for LM Studio, Ollama, OpenAI, Z.ai, DeepSeek, OpenRouter and
 ## Features
 
 - Add as many servers as you like and pick the provider and model per chat. Common services can be picked from a list; online ones need an API key
-- Streaming replies with their speed, adjustable temperature, and image attachments for models that can see
+- Streaming replies with formatting (headings, lists, tables, code blocks) and their speed, adjustable temperature, and image attachments for models that can see
+- Links in replies show their full address and open in your browser when you click them. LM Chat never opens one by itself
 - Assistants: built-in ones, or your own with a name and system prompt
 - Translate: text from one language to another, with a history you can open on the right and a system prompt you can change
 - Import your chats and translations from Cherry Studio 2 (see below)

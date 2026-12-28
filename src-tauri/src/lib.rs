@@ -7,6 +7,7 @@ mod db;
 mod folder_tools;
 mod images;
 mod inspect;
+mod links;
 mod prices;
 mod providers;
 mod recovery;
@@ -283,6 +284,12 @@ fn save_image(app: tauri::AppHandle, data_url: String) -> Result<String, String>
     let path = dir.join(format!("image-{}.png", db::now_ms()));
     std::fs::write(&path, images::bytes(&data_url)?).map_err(|e| e.to_string())?;
     Ok(path.display().to_string())
+}
+
+/// Open a link from a reply in the user's browser.
+#[tauri::command]
+async fn open_link(address: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || links::open(&address)).await.map_err(|e| e.to_string())?
 }
 
 /// Open a folder for an agent to work in.
@@ -1086,6 +1093,7 @@ pub fn run() {
             save_persona,
             delete_persona,
             save_image,
+            open_link,
             detect_context_size,
             set_context_override,
             trim_messages,
