@@ -242,8 +242,12 @@ impl Db {
                     Some(c) if looks_encrypted(&stored) => match c.decrypt(&stored) {
                         Ok(plain) => plain,
                         // Damaged earlier and unreadable already. Leave it alone
-                        // so it can't block the rest.
-                        Err(_) => continue,
+                        // so it can't block the rest — but say so, or the gap
+                        // stays invisible.
+                        Err(e) => {
+                            eprintln!("vault: {table}.{col} row {id} could not be decrypted and was left as it is: {e}");
+                            continue;
+                        }
                     },
                     _ => stored,
                 };

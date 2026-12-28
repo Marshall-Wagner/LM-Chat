@@ -306,7 +306,21 @@ impl Action {
                 if let Some(parent) = path.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
-                fs::write(&path, &after).map_err(|e| format!("Could not save {name}: {e}"))?;
+                // Write to a temporary file and rename it over the target, so a
+                // crash mid-write cannot leave a half-saved file behind.
+                let tmp = path.with_file_name(format!(
+                    "{}.{}-{}.tmp",
+                    path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into()),
+                    std::process::id(),
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0)
+                ));
+                match fs::write(&tmp, &after).and_then(|_| fs::rename(&tmp, &path)) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(format!("Could not save {name}: {e}"));
+                    }
+                }
                 let done = format!("{} {name}", if before.is_some() { "Changed" } else { "Created" });
                 Ok((done.clone(), format!("{done}.")))
             }
@@ -411,10 +425,12 @@ fn page(text: &str, first: usize, max: usize) -> Result<String, String> {
     }
     let (mut out, mut last) = (String::new(), first - 1);
     for line in &lines[first - 1..] {
-        if last >= first && out.len() + line.len() > max {
+        // Both budgets count characters, never bytes.
+        let room = max.saturating_sub(out.chars().count());
+        if line.chars().count() > room {
             break;
         }
-        out.push_str(&clip(line, max));
+        out.push_str(line);
         out.push('\n');
         last += 1;
     }
@@ -428,6 +444,7 @@ fn page(text: &str, first: usize, max: usize) -> Result<String, String> {
 fn search(folder: &Folder, start: &Path, wanted: &str, max: usize) -> String {
     let wanted = wanted.to_lowercase();
     let (mut found, mut size, mut checked) = (Vec::new(), 0, 0);
+    let mut skipped = 0;
     let mut folders = vec![start.to_path_buf()];
     while let Some(path) = folders.pop() {
         for entry in fs::read_dir(&path).into_iter().flatten().flatten() {
@@ -436,7 +453,12 @@ fn search(folder: &Folder, start: &Path, wanted: &str, max: usize) -> String {
             if kind.is_dir() && !SKIP.iter().any(|s| entry.file_name().eq_ignore_ascii_case(s)) {
                 folders.push(entry.path());
             }
-            if !kind.is_file() || entry.metadata().is_ok_and(|info| info.len() > MAX_FILE / 10) {
+            if !kind.is_file() {
+                continue;
+            }
+            if entry.metadata().is_ok_and(|info| info.len() > MAX_FILE / 10) {
+                // Too big to read; say so at the end rather than hide the gap.
+                skipped += 1;
                 continue;
             }
             checked += 1;
@@ -447,12 +469,24 @@ fn search(folder: &Folder, start: &Path, wanted: &str, max: usize) -> String {
                 found.push(hit);
                 if size > max || checked > 20_000 {
                     found.push("[Stopped here. Search for something more specific.]".into());
+                    if skipped > 0 {
+                        found.push(format!("({skipped} file(s) over 1 MB were skipped.)"));
+                    }
                     return found.join("\n");
                 }
             }
         }
     }
-    if found.is_empty() { "Nothing found.".into() } else { found.join("\n") }
+    if found.is_empty() {
+        if skipped > 0 {
+            return format!("Nothing found. ({skipped} file(s) over 1 MB were skipped.)");
+        }
+        return "Nothing found.".into();
+    }
+    if skipped > 0 {
+        found.push(format!("({skipped} file(s) over 1 MB were skipped.)"));
+    }
+    found.join("\n")
 }
 
 #[cfg(test)]

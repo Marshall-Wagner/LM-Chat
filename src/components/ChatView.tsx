@@ -311,7 +311,11 @@ export default function ChatView({
     const withImages = (words: string) => [words, images.map((a, i) => `![image ${i + 1}](${a})`).join('\n')].filter(Boolean).join('\n\n');
     const shown = withImages(typed ?? text);
     onStart(conversation.id, shown, messages.length, async () => {
-      if (to !== stage) await changeStage(to);
+      try {
+        if (to !== stage) await changeStage(to);
+      } catch {
+        /* the stage is cosmetic; the message must not be lost */
+      }
       const { size } = await contextOf(model, info).catch(() => ({ size: DEFAULT_CONTEXT }));
       // An agent also needs room for what it reads.
       const budget = Math.max(512, mode === 'agent' ? Math.floor(size / 2) : size - RESERVE_FOR_REPLY);

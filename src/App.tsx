@@ -159,9 +159,9 @@ export default function App() {
       const id = await addConversation(text.title, builtIn[0].systemPrompt, mode);
       // Agents can use two models, so take over those of the newest task.
       const { provider_id: providerId, model, plan_provider_id: planProvider, plan_model: planModel } = listed[0] ?? {};
-      if (mode === 'agent') {
+      if (mode === 'agent' && listed[0]) {
         await patchConversation(id, { providerId, model });
-        if (planProvider != null) await setPlanModel(id, planProvider, planModel ?? '');
+        if (planProvider != null && planModel) await setPlanModel(id, planProvider, planModel);
       }
       await refreshConversations();
       select(id);

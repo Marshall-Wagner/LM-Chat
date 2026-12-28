@@ -33,8 +33,18 @@ pub async fn run_with(command: &str, dir: &Path, limit: Duration, variables: &[(
          {command}\n\
          $ok = $?; if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; if (-not $ok) {{ exit 1 }}"
     );
-    let windows = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-    let mut child = tokio::process::Command::new(format!("{windows}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
+    // Prefer PowerShell 7 (pwsh) when it is installed; it is faster and
+    // understands modern syntax. Fall back to the built-in Windows PowerShell.
+    let shell = std::env::var("ProgramFiles")
+        .ok()
+        .map(|pf| std::path::Path::new(&pf).join("PowerShell").join("pwsh.exe"))
+        .filter(|p| p.exists())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| {
+            let windows = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+            format!("{windows}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+        });
+    let mut child = tokio::process::Command::new(&shell)
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-Command", &script])
         .current_dir(dir)
         .envs(variables.iter().copied())

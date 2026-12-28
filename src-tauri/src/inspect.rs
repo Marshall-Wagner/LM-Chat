@@ -129,7 +129,7 @@ fn variable_mistakes(report: &Report) -> Vec<String> {
         }
     }
     // The way cmd writes variables.
-    if !report.commands.iter().any(|c| is(c, &["cmd", "setx", "reg", "schtasks", "powershell"])) {
+    if !report.commands.iter().any(|c| is(c, &["cmd", "setx", "reg", "schtasks", "powershell", "pwsh"])) {
         for text in report.commands.iter().flat_map(|c| &c.args).filter(|a| a.kind != "name").map(|a| &a.value) {
             for name in text.split('%').skip(1).step_by(2) {
                 if text.contains(&format!("%{name}%")) && !name.is_empty() && !name.contains(['=', ' ']) && std::env::var_os(name).is_some() {
@@ -647,7 +647,7 @@ mod tests {
         let cases = [
             ("echo $PATH", "$env:PATH"),
             ("echo %PATH%", "$env:PATH"),
-            ("echo $env:PAHT", "Did you mean $env:PATH?"),
+            ("echo $env:PAHT", "Did you mean $env:Path?"),
             ("Remove-Item -Recurse \"$DIR\\x\"", "$DIR is never set"),
             ("$folder = 'src'; ls $fodler", "Did you mean $folder?"),
             ("gti status", "Did you mean git"),

@@ -29,6 +29,8 @@ interface Props {
 }
 
 const KINDS = ['openai-compatible', 'lm-studio', 'ollama'];
+/// Mirrors `MIN_PASSPHRASE_LEN` in vault.rs.
+const MIN_PASSPHRASE_LEN = 8;
 
 export default function SettingsView({ providers, refreshProviders, priceFor, onImported, onToast }: Props) {
   const [editing, setEditing] = useState<Partial<ProviderRow> | null>(null);
@@ -187,10 +189,13 @@ export default function SettingsView({ providers, refreshProviders, priceFor, on
     if (j < 0 || j >= order.length) return;
     [order[idx], order[j]] = [order[j], order[idx]];
     const next = order.join(',');
+    const before = fallbackOrder;
     setFallbackOrder(next);
     try {
       await setSetting('fallback_order', next);
     } catch (e) {
+      // Roll the screen back to what the database still holds.
+      setFallbackOrder(before);
       onToast('err', String(e));
     }
   };
@@ -330,13 +335,13 @@ export default function SettingsView({ providers, refreshProviders, priceFor, on
             </p>
             <div className="form-row">
               <label>Passphrase</label>
-              <input type="password" value={newPass} onChange={(e) => setNewPass(e.target.value)} placeholder="At least 4 characters" />
+              <input type="password" value={newPass} onChange={(e) => setNewPass(e.target.value)} placeholder={`At least ${MIN_PASSPHRASE_LEN} characters`} />
             </div>
             <div className="form-row">
               <label />
               <button
                 className="primary"
-                disabled={vaultBusy || newPass.length < 4}
+                disabled={vaultBusy || newPass.length < MIN_PASSPHRASE_LEN}
                 onClick={() => doVault(() => vault_setup(newPass), 'Encryption enabled.')}
               >
                 {vaultBusy ? 'Working…' : 'Enable encryption'}
@@ -374,13 +379,13 @@ export default function SettingsView({ providers, refreshProviders, priceFor, on
                 </div>
                 <div className="form-row">
                   <label>New</label>
-                  <input type="password" value={newPass} onChange={(e) => setNewPass(e.target.value)} placeholder="At least 4 characters" />
+                  <input type="password" value={newPass} onChange={(e) => setNewPass(e.target.value)} placeholder={`At least ${MIN_PASSPHRASE_LEN} characters`} />
                 </div>
                 <div className="form-row">
                   <label />
                   <button
                     className="primary"
-                    disabled={vaultBusy || oldPass.length === 0 || newPass.length < 4}
+                    disabled={vaultBusy || oldPass.length === 0 || newPass.length < MIN_PASSPHRASE_LEN}
                     onClick={() => doVault(() => vault_change(oldPass, newPass), 'Passphrase changed.')}
                   >
                     {vaultBusy ? 'Working…' : 'Change passphrase'}

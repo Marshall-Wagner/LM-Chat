@@ -21,11 +21,12 @@ export function useModels(
           return;
         } catch (e) {
           lastErr = e;
-          if (!cancelled) setModels([]);
           await new Promise((r) => setTimeout(r, 800));
         }
       }
       if (!cancelled) {
+        // Only after both attempts: a good list stays until there is none.
+        setModels([]);
         onToast('err', `Could not load models from ${provider.name}: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`);
       }
     })();

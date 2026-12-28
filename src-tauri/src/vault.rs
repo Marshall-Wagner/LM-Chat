@@ -8,7 +8,7 @@ use crate::crypto::{self, Crypto, VaultKeys, Verified};
 use crate::cherry::{Chat, Translation};
 use crate::db::Db;
 
-const MIN_PASSPHRASE_LEN: usize = 4;
+const MIN_PASSPHRASE_LEN: usize = 8;
 
 enum Key {
     /// Encryption is not enabled; values are stored as plaintext.
@@ -201,7 +201,7 @@ mod tests {
     fn full_lifecycle_keeps_data() {
         let tmp = TempDb::new("lifecycle");
         let mut s = filled(&tmp);
-        s.setup("first pass").unwrap();
+        s.setup("first passphrase").unwrap();
         assert_all_encrypted(&s);
         assert_readable(&s);
         assert!(s.setup("again").is_err());
@@ -211,19 +211,19 @@ mod tests {
         assert!(!s.status().unlocked);
         assert!(s.enc("x").is_err(), "must not store plaintext while locked");
         assert!(s.unlock("wrong").is_err());
-        assert_eq!(s.unlock("first pass"), Ok(None));
+        assert_eq!(s.unlock("first passphrase"), Ok(None));
         assert_readable(&s);
 
-        assert!(s.change("wrong", "second pass").is_err());
-        s.change("first pass", "second pass").unwrap();
+        assert!(s.change("wrong", "second passphrase").is_err());
+        s.change("first passphrase", "second passphrase").unwrap();
         assert_all_encrypted(&s);
         assert_readable(&s);
         drop(s);
 
         let mut s = Store::new(tmp.open()).unwrap();
-        assert!(s.unlock("first pass").is_err());
-        s.unlock("second pass").unwrap();
-        s.disable("second pass").unwrap();
+        assert!(s.unlock("first passphrase").is_err());
+        s.unlock("second passphrase").unwrap();
+        s.disable("second passphrase").unwrap();
         assert!(!s.status().enabled);
         assert_readable(&s);
         assert_eq!(s.db.list_messages(1).unwrap()[0].content_enc, "plain");
@@ -262,7 +262,7 @@ mod tests {
         for i in 0..300 {
             s.db.add_message(1, "user", &format!("TOPSECRET-{i} {}", "x".repeat(200))).unwrap();
         }
-        s.setup("pass").unwrap();
+        s.setup("passphrase").unwrap();
         drop(s);
         let bytes = std::fs::read(tmp.path()).unwrap();
         assert!(!bytes.windows(9).any(|w| w == b"TOPSECRET"));
