@@ -23,7 +23,7 @@ pub const TOOLS: [Tool; 6] = [
     Tool { name: "edit_file", label: "Edit files", description: "Replace one passage in a text file.",
         params: &[PATH, ("old_text", "string", "The exact text to replace. It must occur only once, so include enough of it", true),
             ("new_text", "string", "The text to put in its place", true)] },
-    Tool { name: "run_command", label: "Run commands", description: "Run a command in Windows PowerShell 5.1 and get its output.",
+    Tool { name: "run_command", label: "Run commands", description: "Run a PowerShell command and get its output.",
         params: &[("command", "string", "The command", true), ("seconds", "integer", "Time limit, 120 if left out, at most 600", false)] },
 ];
 

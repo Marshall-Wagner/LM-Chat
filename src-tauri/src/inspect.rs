@@ -4,7 +4,7 @@
 
 use crate::folder_tools::{first_line, Folder};
 use crate::spelling::{closest, did_you_mean};
-use crate::terminal;
+use crate::terminal::{self, Shell};
 use serde::Deserialize;
 use std::path::Path;
 use std::time::Duration;
@@ -65,7 +65,11 @@ pub struct Check {
 
 /// Err describes a mistake in the command, for the model to correct.
 pub async fn check(command: &str, folder: &Folder) -> Result<Check, String> {
-    let output = terminal::run_with(SCRIPT, folder.shown().as_ref(), Duration::from_secs(20), &[("LM_CHAT_COMMAND", command)]).await;
+    check_for(terminal::shell().await, command, folder).await
+}
+
+async fn check_for(shell: &Shell, command: &str, folder: &Folder) -> Result<Check, String> {
+    let output = terminal::run_in(shell, SCRIPT, folder.shown().as_ref(), Duration::from_secs(20), &[("LM_CHAT_COMMAND", command)]).await;
     let Some(report) = output.ok().and_then(|o| serde_json::from_str::<Report>(&o.text).ok()) else {
         return Ok(Check { reason: Some("LM Chat could not check it.".into()), warnings: Vec::new(), creates: false, not_found: Vec::new() });
     };
@@ -142,8 +146,8 @@ fn variable_mistakes(report: &Report) -> Vec<String> {
     found
 }
 
-/// PowerShell's word for common Unix commands.
-const TRANSLATED: [(&str, &str); 9] = [
+/// PowerShell's word for common Unix commands, and for some that only Windows PowerShell has.
+const TRANSLATED: [(&str, &str); 11] = [
     ("grep", "Select-String"),
     ("head", "Get-Content -TotalCount 10"),
     ("tail", "Get-Content -Tail 10"),
@@ -153,6 +157,8 @@ const TRANSLATED: [(&str, &str); 9] = [
     ("export", "$env:NAME = 'value'"),
     ("sudo", "the command without sudo"),
     ("open", "Invoke-Item"),
+    ("wget", "Invoke-WebRequest"),
+    ("gwmi", "Get-CimInstance"),
 ];
 
 fn missing_commands(report: &Report, folder: &Folder) -> Vec<String> {
@@ -533,10 +539,23 @@ mod tests {
             Self(dir, folder)
         }
 
-        /// Checks several commands at once.
-        fn check(&self, commands: &[&str]) -> Vec<Result<Check, String>> {
-            tauri::async_runtime::block_on(futures_util::future::join_all(commands.iter().map(|c| check(c, &self.1))))
+        fn check_for(&self, shell: &Shell, commands: &[&str]) -> Vec<Result<Check, String>> {
+            tauri::async_runtime::block_on(futures_util::future::join_all(commands.iter().map(|c| check_for(shell, c, &self.1))))
         }
+
+        /// Checks several commands at once. Every version has to come to the same answer.
+        fn check(&self, commands: &[&str]) -> Vec<Result<Check, String>> {
+            let newest = self.check_for(newest(), commands);
+            let safe = |result: &Result<Check, String>| result.as_ref().map(|check| check.reason.is_none()).ok();
+            for ((command, new), old) in commands.iter().zip(&newest).zip(self.check_for(&Shell::windows(), commands)) {
+                assert_eq!(safe(new), safe(&old), "{command}: {new:?} but {old:?}");
+            }
+            newest
+        }
+    }
+
+    fn newest() -> &'static Shell {
+        tauri::async_runtime::block_on(terminal::shell())
     }
 
     impl Drop for Temp {
@@ -577,6 +596,7 @@ mod tests {
             "Get-Content a.txt | Get-Content", "echo ..\\secret.txt | cat", "gci | select -ExpandProperty Parent | gci", "cd ..; ls", "cat a.txt:stream", "ls s*\\..\\..",
             // can't be known in advance
             "ls $PWD", "ls (Get-Location)", "ls | % { rm $_ }", "ls | where { rm $_ }", "Get-Content a.txt -Wait", "ls \"$(rm a.txt)\"", "ls -Path", "",
+            "cat Temp:\\x", "ls -FollowSymlink", "cat a.txt -AsByteStream", // only in PowerShell 7
             "Get-ChildItem | Format-Table @{ e = { rm a.txt } }", "cat s*\\b.py", "cat [s]rc\\b.py", "ls src -Name | cat", "using module .\\screenshot.ps1; ls",
         ];
         for (command, result) in commands.iter().zip(t.check(&commands)) {
@@ -647,14 +667,13 @@ mod tests {
         let cases = [
             ("echo $PATH", "$env:PATH"),
             ("echo %PATH%", "$env:PATH"),
-            ("echo $env:PAHT", "Did you mean $env:Path?"),
+            ("echo $env:PAHT", "Did you mean $env:P"),
             ("Remove-Item -Recurse \"$DIR\\x\"", "$DIR is never set"),
             ("$folder = 'src'; ls $fodler", "Did you mean $folder?"),
             ("gti status", "Did you mean git"),
             ("Get-ChildItme", "Did you mean Get-ChildItem"),
             (".\\sshot.ps1", "Did you mean screenshot.ps1?"),
             ("ls; grep x a.txt", "called grep"),
-            ("ls && ls", "can't read this command"),
             ("echo 'unfinished", "can't read this command"),
         ];
         // Git for Windows can bring grep along.
@@ -673,6 +692,34 @@ mod tests {
         for (command, result) in fine.iter().zip(t.check(&fine)) {
             assert!(result.is_ok(), "{command}: {result:?}");
         }
+    }
+
+    #[test]
+    fn versions_differ_in_what_they_can_read() {
+        let t = Temp::new("versions");
+        let new_words = ["ls && cat a.txt", "ls src || ls", "Test-Path src && Test-Path a.txt && ls | sort Name"];
+        let not_safe = [
+            "ls &", "ls | cat &", "ls && ls &", "ls && rm a.txt", "ls || rm a.txt", "cat ..\\secret.txt && ls", "ls && cat ..\\secret.txt", "cd .. && ls",
+            "$true ? (ls) : (rm a.txt)", "$x = $null; $x ??= rm a.txt", "(ls)?.Delete()", "ls && ./screenshot.ps1", "ls clean{ rm a.txt }",
+        ];
+        for result in t.check_for(&Shell::windows(), &new_words) {
+            assert!(result.as_ref().is_err_and(|e| e.contains("can't read this command")), "{result:?}");
+        }
+        if newest().description().starts_with("Windows") {
+            return; // there is no other version on this computer
+        }
+        for (command, result) in new_words.iter().zip(t.check_for(newest(), &new_words)) {
+            assert_eq!(result, Ok(Check { reason: None, warnings: vec![], creates: false, not_found: vec![] }), "{command}");
+        }
+        for (command, result) in not_safe.iter().zip(t.check_for(newest(), &not_safe)) {
+            assert!(result.as_ref().map_or(true, |check| check.reason.is_some()), "{command}: {result:?}");
+        }
+        for (command, instead) in [("wget https://example.com", "Invoke-WebRequest"), ("gwmi Win32_BIOS", "Get-CimInstance")] {
+            // Other programs can bring wget along.
+            let result = t.check_for(newest(), &[command]).remove(0);
+            assert!(result.as_ref().map_or_else(|e| e.contains(instead), |check| check.reason.is_some()), "{command}: {result:?}");
+        }
+        assert_eq!(std::fs::read_dir(t.1.find("").unwrap()).unwrap().count(), 3, "nothing may run while checking");
     }
 
     #[test]

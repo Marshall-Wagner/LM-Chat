@@ -15,6 +15,7 @@ A desktop chat app for LM Studio, Ollama, OpenAI, Z.ai, DeepSeek, OpenRouter and
 - Plan and Act: an agent first writes a plan without changing anything, then carries it out. Each mode can use its own provider and model (see below)
 - Slash commands such as `/review`, and your own (see below)
 - Per task you can let safe steps run without asking (see below)
+- Commands run in the newest PowerShell 7 (or later) on the computer, or in Windows PowerShell 5.1 if there is none
 - Commands are checked before they run: programs that don't exist, `$PATH` instead of `$env:PATH`, variables that are never set, and misspelled names are sent back to the agent with a suggestion
 - An agent that keeps repeating a step with the same result is warned, then stopped. A fallback model of your choice can take over instead, once per message
 - Estimated costs per reply, chat and month, from a public price list ([models.dev](https://models.dev)) or prices you type in

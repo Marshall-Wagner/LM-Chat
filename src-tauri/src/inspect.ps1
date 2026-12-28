@@ -9,7 +9,8 @@
     if ($errors) { return @{ error = "$($errors[0].Message) (line $($errors[0].Extent.StartLineNumber))" } | ConvertTo-Json -Compress }
 
     $nodes = @($ast.FindAll({ $true }, $true))
-    $plain = 'ScriptBlockAst', 'NamedBlockAst', 'PipelineAst', 'CommandAst', 'CommandParameterAst', 'StringConstantExpressionAst',
+    # A chain is a && b, which only PowerShell 7 has.
+    $plain = 'ScriptBlockAst', 'NamedBlockAst', 'PipelineAst', 'PipelineChainAst', 'CommandAst', 'CommandParameterAst', 'StringConstantExpressionAst',
         'ConstantExpressionAst', 'ArrayLiteralAst', 'MergingRedirectionAst'
     $own = @($nodes | Where-Object { $_ -is "$lang.FunctionDefinitionAst" } | ForEach-Object { $_.Name })
 
@@ -67,7 +68,8 @@
     })
 
     @{
-        simple = -not $ast.ScriptRequirements -and -not @($nodes | Where-Object { $plain -notcontains $_.GetType().Name })
+        # Background is an & at the end, which goes on in another process.
+        simple = -not $ast.ScriptRequirements -and -not @($nodes | Where-Object { $plain -notcontains $_.GetType().Name -or $_.Background })
         commands = $commands
         unset = $unset
         variables = @($nodes | Where-Object { $_ -is "$lang.VariableExpressionAst" } | ForEach-Object { "$($_.VariablePath.UserPath)" } | Select-Object -Unique)
