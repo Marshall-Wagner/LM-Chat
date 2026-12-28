@@ -34,6 +34,7 @@ import { Persona, toPersona } from '../lib/presets';
 import { Run } from '../lib/runs';
 import ApprovalCard from './ApprovalCard';
 import CommandMenu from './CommandMenu';
+import MessageText from './MessageText';
 import PersonaEditor from './PersonaEditor';
 import Status from './Status';
 import {
@@ -618,7 +619,7 @@ export default function ChatView({
         {messages.map((m, i) => (
           <div key={m.id} className={`msg ${m.role}`}>
             <div className="role-label">{m.role === 'user' ? 'You' : m.stage === 'plan' ? 'Plan' : 'Assistant'}</div>
-            <div className="msg-text">{renderContent(m.content, m.role === 'assistant')}</div>
+            <div className="msg-text"><MessageText content={m.content} fullWidth={m.role === 'assistant'} /></div>
             {m.role === 'assistant' && (
               <div className="msg-footer">
                 {m.stage === 'plan' && usesFolder && !sending && i === messages.length - 1 && (
@@ -660,7 +661,7 @@ export default function ChatView({
         {run?.text && (
           <div className="assistant msg stream-cursor">
             <div className="role-label">Assistant</div>
-            <div className="msg-text">{renderContent(run.text, true)}</div>
+            <div className="msg-text"><MessageText content={run.text} fullWidth /></div>
           </div>
         )}
         {run?.approval ? (
@@ -765,7 +766,7 @@ function Pending({ run }: { run: Run }) {
 function Steps({ steps, children }: { steps: string[]; children?: ReactNode }) {
   return (
     <div className="msg assistant pending" role="status">
-      {steps.map((step, i) => <div key={i}>{renderContent(step)}</div>)}
+      {steps.map((step, i) => <div key={i}><MessageText content={step} /></div>)}
       {children}
     </div>
   );
@@ -810,23 +811,5 @@ function readAsDataUrl(f: File): Promise<string> {
     r.onload = () => resolve(String(r.result));
     r.onerror = reject;
     r.readAsDataURL(f);
-  });
-}
-
-/** Renders message content: attached images, quotes (lines starting with "> ") and text. */
-function renderContent(content: string, fullWidth = false) {
-  const parts = content.split(/(!\[image \d+\]\(data:image\/[^)]+\))/g);
-  return parts.map((part, i) => {
-    const m = part.match(/^!\[image \d+\]\((data:image\/[^)]+)\)$/);
-    if (m) {
-      return <img key={i} src={m[1]} alt="attached" style={{ maxWidth: fullWidth ? '100%' : 280, borderRadius: 8, margin: '4px 0', display: 'block' }} />;
-    }
-    return part.split(/((?:^>(?: .*)?(?:\n|$))+)/m).map((text, j) =>
-      j % 2 === 1 ? (
-        <blockquote key={`${i}-${j}`}>{text.trimEnd().replace(/^> ?/gm, '')}</blockquote>
-      ) : (
-        <span key={`${i}-${j}`}>{j > 0 ? text.replace(/^\n/, '') : text}</span>
-      )
-    );
   });
 }

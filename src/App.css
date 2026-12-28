@@ -185,6 +185,18 @@ body {
   opacity: 0.75;
 }
 
+/* A table that is too wide scrolls sideways. */
+.msg .table { margin: 8px 0; overflow-x: auto; color-scheme: dark; }
+.msg table { border-collapse: collapse; font-size: 13px; white-space: normal; word-break: normal; }
+.msg th, .msg td {
+  padding: 6px 10px;
+  text-align: left;
+  vertical-align: top;
+  border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+}
+.msg th { background: rgb(255 255 255 / 0.06); }
+.msg td code, .msg th code { font-family: Consolas, monospace; }
+
 .msg-footer {
   display: flex;
   align-items: center;
