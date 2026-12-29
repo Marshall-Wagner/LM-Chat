@@ -39,8 +39,11 @@ export interface ConversationRow {
 /** Whether an agent only looks and writes a plan, or does things. */
 export type Stage = 'plan' | 'act';
 
-/** Which steps of an agent need approval: all of them, or only those not known to be safe. */
-export type ApprovalMode = 'ask' | 'auto';
+/**
+ * Which steps of an agent need approval: all of them, or only those not known to be safe.
+ * Git commands count as not safe, except with `auto_git` those that only look.
+ */
+export type ApprovalMode = 'ask' | 'auto' | 'auto_git';
 
 /** An assistant, agent or slash command made by the user. */
 export interface PersonaRow {

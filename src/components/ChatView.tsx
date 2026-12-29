@@ -601,18 +601,35 @@ export default function ChatView({
           {conversation.folder && (
             <select
               aria-label="Approval"
-              value={conversation.approval}
+              value={conversation.approval === 'ask' ? 'ask' : 'auto'}
               disabled={sending || locked}
               onChange={(e) => changeApproval(e.target.value as ApprovalMode)}
               title={
-                conversation.approval === 'auto'
-                  ? 'Runs without asking: reading, creating new files, and simple commands that only look at things in this folder. Everything else, and anything outside this folder, still asks.'
-                  : 'You approve every step, including reading files.'
+                conversation.approval === 'ask'
+                  ? 'You approve every step, including reading files.'
+                  : 'Runs without asking: reading, creating new files, and simple commands that only look at things in this folder. Everything else, anything outside this folder, and anything that uses PATH still asks. Git has its own setting.'
               }
             >
               <option value="ask">Ask about everything</option>
               <option value="auto">Auto-approve safe steps</option>
             </select>
+          )}
+          {conversation.folder && (
+            <label
+              title={
+                conversation.approval === 'ask'
+                  ? 'This works together with "Auto-approve safe steps". Right now you approve every step.'
+                  : 'Runs without asking: git commands that only look, such as status, log, diff and show. Everything that changes something, such as add, commit, reset or push, always asks.'
+              }
+            >
+              <input
+                type="checkbox"
+                checked={conversation.approval === 'auto_git'}
+                disabled={sending || locked || conversation.approval === 'ask'}
+                onChange={(e) => changeApproval(e.target.checked ? 'auto_git' : 'auto')}
+              />
+              Auto-approve safe git commands
+            </label>
           )}
         </div>
       )}

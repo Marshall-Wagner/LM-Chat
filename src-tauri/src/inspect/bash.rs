@@ -2,7 +2,10 @@
 // apart here. The reader doesn't know all of Bash. Whatever it doesn't fully understand is
 // never `plain`, and then the user is asked.
 
-use super::{harmless_git, has_links, is_in, plain_repository, Check};
+use super::{
+    about_path, git_warnings, harmless_git, has_links, has_name, is_in, plain_repository, starts_git, variables_in, Check, CHANGES_PATH, HIDDEN_GIT,
+    PATH_FOR_GOOD, RUNS_CODE, USES_PATH, USES_VARIABLES,
+};
 use crate::folder_tools::{first_line, Folder};
 use crate::spelling::{closest, did_you_mean};
 use crate::terminal;
@@ -23,7 +26,7 @@ pub async fn check(command: &str, folder: &Folder) -> Result<Check, String> {
             let error = error.split_once("-c: ").map_or(error, |(_, error)| error);
             return Err(format!("Bash can't read this command: {error}"));
         }
-        _ => return Ok(Check { reason: Some("LM Chat could not check it.".into()), warnings: Vec::new(), creates: false, not_found: Vec::new() }),
+        _ => return Ok(Check { reason: Some("LM Chat could not check it.".into()), warnings: Vec::new(), creates: false, git: false, not_found: Vec::new() }),
     }
     let (command, folder) = (command.to_string(), folder.clone());
     tauri::async_runtime::spawn_blocking(move || judge(&read_script(&command), &folder, &Computer::this(&folder))).await.map_err(|e| e.to_string())?
@@ -574,7 +577,8 @@ fn judge(script: &Script, folder: &Folder, computer: &Computer) -> Result<Check,
         .filter(|w| !w.glob && w.text.contains('.') && !w.text.contains(char::is_whitespace) && folder.find(&w.text).is_ok_and(|path| !path.exists()))
         .map(|w| w.text.clone())
         .collect();
-    Ok(Check { reason, warnings, creates: script.commands.iter().any(|c| c.program() == "mkdir"), not_found })
+    let runs = |program: &str| script.commands.iter().any(|c| c.program() == program);
+    Ok(Check { reason, warnings, creates: runs("mkdir"), git: runs("git"), not_found })
 }
 
 /// Variables that Bash itself sets.
@@ -673,12 +677,14 @@ fn warnings(script: &Script, folder: &Folder, computer: &Computer) -> Vec<String
             found.push(text.into());
         }
     };
+    if let Some(note) = about_path(&path_notes(script)) {
+        warn(true, note);
+    }
     let mut before: Option<usize> = None;
     for c in &script.commands {
         let program = c.program();
         let args: Vec<&str> = c.args().iter().map(|w| w.text.as_str()).collect();
         let arg = |wanted: &[&str]| args.iter().any(|a| wanted.contains(a));
-        let subcommand = args.iter().find(|a| !a.starts_with('-')).copied().unwrap_or_default();
         warn(
             ["rm", "rmdir", "unlink", "shred", "truncate", "dd", "wipefs"].contains(&program)
                 || program.starts_with("mkfs")
@@ -687,12 +693,11 @@ fn warnings(script: &Script, folder: &Folder, computer: &Computer) -> Vec<String
             "Deletes something. It will not be in the trash.",
         );
         if program == "git" {
-            warn(
-                subcommand == "clean" || (subcommand == "reset" && arg(&["--hard"])) || ["checkout", "restore", "stash"].contains(&subcommand),
-                "Can throw away changes that are not committed yet.",
-            );
-            warn(subcommand == "push", "Sends commits to another computer.");
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            git_warnings(&args).into_iter().for_each(|text| warn(true, text));
         }
+        let runs_code = RUNS_CODE.contains(&program) || (program == "find" && args.iter().any(|a| a.starts_with("-exec") || a.starts_with("-ok")));
+        warn(runs_code && args.iter().any(|a| starts_git(a)), HIDDEN_GIT);
         warn(["curl", "wget", "ssh", "scp", "sftp", "ftp", "rsync", "nc", "ncat", "telnet"].contains(&program), "Connects to the internet.");
         // Such as curl ... | sh
         let shell = ["sh", "bash", "dash", "zsh", "python", "python3", "perl", "node", "ruby"].contains(&program);
@@ -710,6 +715,54 @@ fn warnings(script: &Script, folder: &Folder, computer: &Computer) -> Vec<String
         );
         if !c.inner {
             before = Some(c.pipeline);
+        }
+    }
+    found
+}
+
+/// Files with settings for every new terminal.
+const STARTUP: [&str; 9] =
+    [".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc", ".zprofile", ".zshenv", "/etc/environment", "/etc/profile"];
+
+/// What a command does with PATH and other environment variables.
+fn path_notes(script: &Script) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    let is_path = |name: &String| name == "PATH";
+    if script.set.iter().any(is_path) {
+        found.push(CHANGES_PATH);
+    }
+    if script.used.iter().any(is_path) {
+        found.push(USES_PATH);
+    }
+    let startup = |w: &Word| STARTUP.iter().any(|name| w.text.ends_with(name));
+    if script.writes && script.redirected.iter().any(startup) {
+        found.push(PATH_FOR_GOOD);
+    }
+    if script.redirected.iter().any(|w| has_name(&w.text, "/environ")) {
+        found.push(USES_VARIABLES);
+    }
+    for c in &script.commands {
+        let program = c.program();
+        let texts = || c.args().iter().map(|w| w.text.as_str());
+        if texts().any(|t| t.starts_with("PATH=")) {
+            found.push(CHANGES_PATH);
+        }
+        if ["tee", "sed", "cp", "mv", "ln", "install"].contains(&program) && c.args().iter().any(startup) {
+            found.push(PATH_FOR_GOOD);
+        }
+        if RUNS_CODE.contains(&program) {
+            found.extend(texts().filter_map(variables_in));
+        }
+        // Without a name or another command, these show all of them.
+        let shows = match program {
+            "printenv" => true,
+            "set" => c.args().is_empty(),
+            "env" => texts().all(|t| t.starts_with('-') || t.contains('=')),
+            "export" | "declare" | "typeset" => texts().all(|t| t.starts_with('-')),
+            _ => texts().any(|t| has_name(t, "/environ")),
+        };
+        if shows {
+            found.push(if program == "printenv" && texts().any(|t| t == "PATH") { USES_PATH } else { USES_VARIABLES });
         }
     }
     found
@@ -993,7 +1046,7 @@ mod tests {
             let programs = [
                 "ls", "cat", "tac", "head", "tail", "wc", "grep", "egrep", "sort", "uniq", "cut", "tr", "diff", "stat", "file", "du", "tree", "realpath", "sha256sum",
                 "basename", "which", "whoami", "uname", "date", "find", "sed", "mkdir", "git", "node", "npm", "python3", "rm", "cp", "mv", "tee", "touch", "ln",
-                "sudo", "curl", "bash", "sh", "awk", "xargs", "chmod", "apt", "env", "timeout", "make",
+                "sudo", "curl", "bash", "sh", "awk", "xargs", "chmod", "apt", "env", "printenv", "timeout", "make",
             ];
             for program in programs {
                 std::fs::write(dir.join("bin").join(program), "").unwrap();
@@ -1031,7 +1084,50 @@ mod tests {
         let t = Temp::new("safe");
         for command in SAFE {
             let check = t.check(command).unwrap_or_else(|e| panic!("{command}: {e}"));
-            assert_eq!((check.reason, check.warnings), (None, vec![]), "{command}");
+            assert_eq!((check.reason, check.warnings, check.git), (None, vec![], command.starts_with("git ")), "{command}");
+        }
+    }
+
+    #[test]
+    fn git_is_noticed_and_path_always_asks() {
+        let t = Temp::new("git");
+        for command in ["git status", "ls && git diff", "sudo git push", "ls | xargs git add", "echo \"$(git log)\"", "if git diff; then ls; fi", "mkdir docs; git --version"] {
+            assert!(t.check(command).unwrap().git, "{command}");
+        }
+        for command in ["bash -c 'git push'", "sh -c 'cd src && git push'", "find . -name x -exec git add {} +", "python3 -c \"run(['git', 'push'])\"", "eval 'git push'"] {
+            let check = t.check(command).unwrap();
+            assert!(check.reason.is_some() && check.warnings.iter().any(|w| w == HIDDEN_GIT), "{command}: {:?}", check.warnings);
+        }
+        for (command, expected) in [
+            ("echo $PATH", USES_PATH),
+            ("echo \"${PATH}\"", USES_PATH),
+            ("echo ${PATH//:/ }", USES_PATH),
+            ("echo $PATH | tr : ' '", USES_PATH),
+            ("printenv PATH", USES_PATH),
+            ("bash -c 'echo $PATH'", USES_PATH),
+            ("env", USES_VARIABLES),
+            ("printenv", USES_VARIABLES),
+            ("export -p", USES_VARIABLES),
+            ("set | grep x", USES_VARIABLES),
+            ("cat /proc/self/environ", USES_VARIABLES),
+            ("python3 -c 'import os; print(os.environ)'", USES_VARIABLES),
+            ("awk 'BEGIN { print ENVIRON[\"X\"] }'", USES_VARIABLES),
+            ("export PATH=/x:$PATH", CHANGES_PATH),
+            ("PATH=/x ls", CHANGES_PATH),
+            ("PATH+=:/x; ls", CHANGES_PATH),
+            ("env PATH=/x ls", CHANGES_PATH),
+            ("sudo PATH=/x ls", CHANGES_PATH),
+            ("bash -c 'PATH=/x ls'", CHANGES_PATH),
+            ("echo 'export PATH=/x' >> ~/.bashrc", PATH_FOR_GOOD),
+            ("echo x | sudo tee /etc/environment", PATH_FOR_GOOD),
+        ] {
+            let Ok(check) = t.check(command) else { panic!("{command}: {:?}", t.check(command)) };
+            let notes: Vec<_> = check.warnings.iter().filter(|w| w.contains("PATH")).collect();
+            assert!(check.reason.is_some() && notes == [expected], "{command}: {:?}", check.warnings);
+        }
+        for command in ["echo path", "echo '$PATH'", "grep -n '$PATH' a.txt", "find . -name git", "path=src; ls $path", "set -e; ls", "export A=1", "env X=1 ls", "echo x > b.txt"] {
+            let check = t.check(command).unwrap();
+            assert_eq!(check.warnings, Vec::<String>::new(), "{command}");
         }
     }
 

@@ -471,6 +471,15 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .folder-bar span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .folder-bar button { flex-shrink: 0; }
 .folder-bar select { flex-shrink: 0; margin-left: auto; padding: 4px 8px; font-size: 12px; }
+.folder-bar label { display: flex; flex-shrink: 0; align-items: center; gap: 5px; }
+.folder-bar label:has(:disabled) { opacity: 0.6; }
+
+/* The settings go below the folder if there is no room next to it. */
+@media (max-width: 1000px) {
+  .folder-bar { flex-wrap: wrap; }
+  .folder-bar span { flex: 1 1 200px; }
+}
+
 .cost { color: var(--muted); }
 
 .approval { width: 80%; border: 1px solid #e0a63a; }

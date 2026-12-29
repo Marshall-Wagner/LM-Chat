@@ -39,7 +39,8 @@ pub struct ConversationRow {
     pub persona: Option<String>,
     /// Folder the agent may work in
     pub folder: Option<String>,
-    /// Which steps of an agent need the user's approval: ask (all of them) | auto (not the safe ones)
+    /// Which steps of an agent need the user's approval: ask (all of them) | auto (not the
+    /// safe ones) | auto_git (not the git commands that only look either)
     pub approval: String,
     /// What an agent does with the next message: act | plan
     pub stage: String,

@@ -356,10 +356,11 @@ async fn choose_folder(
     Ok(Some(folder))
 }
 
-/// Which steps an agent has to ask about: `ask` (all of them) or `auto` (not the safe ones).
+/// Which steps an agent has to ask about: `ask` (all of them), `auto` (not the safe ones, but
+/// every git command) or `auto_git` (not the git commands that only look either).
 #[tauri::command]
 fn set_approval(state: State<AppState>, id: i64, approval: String) -> Result<(), String> {
-    if !["ask", "auto"].contains(&approval.as_str()) {
+    if !["ask", "auto", "auto_git"].contains(&approval.as_str()) {
         return Err("unknown setting".into());
     }
     state.lock().unwrap().db.set_approval(id, &approval)
@@ -839,7 +840,7 @@ async fn agent_send(
     let conv_id = req.conversation_id;
     open_keyring_to_read(&state).await?;
     let (_running, stopper) = runs.begin(conv_id)?;
-    let (model, fallback, image, folder, auto_approve) = {
+    let (model, fallback, image, folder, auto) = {
         let store = state.lock().unwrap();
         let provider = find_provider(&store, req.provider_id)?;
         let model = agent::Model {
@@ -864,14 +865,18 @@ async fn agent_send(
                 .find_map(|m| newest(&store.dec(&m.content_enc).ok()?));
         }
         let chat = store.db.list_conversations()?.into_iter().find(|c| c.id == conv_id).ok_or("this task was deleted")?;
-        let auto_approve = chat.approval == "auto";
+        let auto = match chat.approval.as_str() {
+            "auto" => agent::Auto::Safe,
+            "auto_git" => agent::Auto::SafeAndGit,
+            _ => agent::Auto::None,
+        };
         let folder = chat
             .folder
             .filter(|_| req.tools.iter().any(|t| agent::needs_folder(t)))
             .map(|path| open_folder(&app, &path))
             .transpose()?;
         store.db.add_message(conv_id, "user", &store.enc(user_message)?)?;
-        (model, fallback, image, folder, auto_approve)
+        (model, fallback, image, folder, auto)
     };
 
     let mut thinking = false;
@@ -908,7 +913,7 @@ async fn agent_send(
         tools: &req.tools,
         image,
         folder,
-        auto_approve,
+        auto,
         stage: req.stage,
     };
     let mut progress = agent::Progress::default();

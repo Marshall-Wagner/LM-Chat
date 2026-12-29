@@ -1,6 +1,9 @@
 // Checks PowerShell commands.
 
-use super::{harmless_git, has_links, is_in, plain_repository, Check};
+use super::{
+    about_path, git_warnings, harmless_git, has_links, is_in, plain_repository, starts_git, variables_in, Check, CHANGES_PATH, HIDDEN_GIT, PATH_FOR_GOOD,
+    RUNS_CODE, USES_PATH, USES_VARIABLES,
+};
 use crate::folder_tools::{first_line, Folder};
 use crate::spelling::{closest, did_you_mean};
 use crate::terminal::{self, Shell};
@@ -20,6 +23,9 @@ struct Report {
     commands: Vec<Command>,
     /// Variables that are used but never set.
     unset: Vec<String>,
+    /// Variables that get a value.
+    set: Vec<String>,
+    /// All of them
     variables: Vec<String>,
     texts: Vec<String>,
     /// Every command there is, if one was not found.
@@ -41,6 +47,17 @@ struct Command {
     args: Vec<Arg>,
 }
 
+impl Command {
+    fn program(&self) -> String {
+        self.target.to_lowercase().trim_end_matches(".exe").to_string()
+    }
+
+    /// The arguments as they were written. PowerShell reads `-s` as the name of a parameter.
+    fn texts(&self) -> Vec<String> {
+        self.args.iter().map(|a| if a.kind == "name" { format!("-{}", a.value) } else { a.value.clone() }).collect()
+    }
+}
+
 #[derive(Deserialize)]
 struct Arg {
     /// name (of a parameter), text, more (of a list) or other (only known when it runs)
@@ -56,7 +73,7 @@ pub async fn check(command: &str, folder: &Folder) -> Result<Check, String> {
 async fn check_for(shell: &Shell, command: &str, folder: &Folder) -> Result<Check, String> {
     let output = terminal::run_in(shell, SCRIPT, folder.shown().as_ref(), Duration::from_secs(20), &[("LM_CHAT_COMMAND", command)]).await;
     let Some(report) = output.ok().and_then(|o| serde_json::from_str::<Report>(&o.text).ok()) else {
-        return Ok(Check { reason: Some("LM Chat could not check it.".into()), warnings: Vec::new(), creates: false, not_found: Vec::new() });
+        return Ok(Check { reason: Some("LM Chat could not check it.".into()), warnings: Vec::new(), creates: false, git: false, not_found: Vec::new() });
     };
     let folder = folder.clone();
     tauri::async_runtime::spawn_blocking(move || judge(&report, &folder)).await.map_err(|e| e.to_string())?
@@ -83,7 +100,7 @@ fn judge(report: &Report, folder: &Folder) -> Result<Check, String> {
         .cloned()
         .collect();
     let creates = report.commands.iter().any(|c| ["mkdir", "new-item"].contains(&c.target.to_lowercase().as_str()));
-    Ok(Check { reason, warnings, creates, not_found })
+    Ok(Check { reason, warnings, creates, git: report.commands.iter().any(|c| c.program() == "git"), not_found })
 }
 
 // Mistakes
@@ -181,13 +198,15 @@ fn warnings(report: &Report, folder: &Folder) -> Vec<String> {
             found.push(text.into());
         }
     };
+    if let Some(note) = about_path(&path_notes(report, &has)) {
+        warn(true, note);
+    }
     for c in &report.commands {
-        let target = c.target.to_lowercase();
-        let target = target.trim_end_matches(".exe");
+        let target = c.program();
+        let target = target.as_str();
         let args: Vec<String> = c.args.iter().map(|a| a.value.to_lowercase()).collect();
         let arg = |wanted: &[&str]| args.iter().any(|a| wanted.contains(&a.trim_start_matches('-')));
         let words = |wanted: &[&str]| args.iter().any(|a| a.split(|c: char| !c.is_alphanumeric()).any(|w| wanted.contains(&w)));
-        let subcommand = args.iter().find(|a| !a.starts_with('-')).map_or("", String::as_str);
         warn(
             ["remove-item", "clear-content", "clear-item", "format-volume", "clear-disk"].contains(&target)
                 || (target == "cmd" && words(&["del", "erase", "rd", "rmdir", "format"]))
@@ -195,12 +214,9 @@ fn warnings(report: &Report, folder: &Folder) -> Vec<String> {
             "Deletes something. It will not be in the Recycle Bin.",
         );
         if target == "git" {
-            warn(
-                subcommand == "clean" || (subcommand == "reset" && arg(&["hard"])) || ["checkout", "restore", "stash"].contains(&subcommand),
-                "Can throw away changes that are not committed yet.",
-            );
-            warn(subcommand == "push", "Sends commits to another computer.");
+            git_warnings(&c.texts()).into_iter().for_each(|text| warn(true, text));
         }
+        warn(RUNS_CODE.contains(&target) && args.iter().any(|a| starts_git(a)), HIDDEN_GIT);
         warn(
             ["invoke-webrequest", "invoke-restmethod", "start-bitstransfer", "curl", "wget", "ssh", "scp", "ftp"].contains(&target),
             "Connects to the internet.",
@@ -212,9 +228,7 @@ fn warnings(report: &Report, folder: &Folder) -> Vec<String> {
         warn(["stop-process", "taskkill", "stop-computer", "restart-computer", "shutdown", "stop-service"].contains(&target), "Can close programs or turn off the computer.");
         warn(target == "runas" || arg(&["runas"]), "Asks for administrator rights.");
         warn(["set-executionpolicy", "set-mppreference", "add-mppreference", "reg", "regedit", "sc", "bcdedit", "netsh"].contains(&target), "Changes how Windows works.");
-        warn(target == "setx", PATH_FOR_GOOD);
     }
-    warn(has(&["setenvironmentvariable"]) || texts.iter().any(|t| t.starts_with("hk") && t.ends_with("\\environment")), PATH_FOR_GOOD);
     warn(has(&["delete"]), "Deletes something. It will not be in the Recycle Bin.");
     // Those that are certainly empty were refused already.
     for name in report.unset.iter().filter(|n| !n.starts_with("env:")) {
@@ -223,8 +237,53 @@ fn warnings(report: &Report, folder: &Folder) -> Vec<String> {
     found
 }
 
-const PATH_FOR_GOOD: &str =
-    "Changes environment variables such as PATH for good. A mistake there can keep other programs from working.";
+/// What a command does with PATH and other environment variables.
+fn path_notes(report: &Report, has: &dyn Fn(&[&str]) -> bool) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    let is_path = |name: &String| name.eq_ignore_ascii_case("env:path");
+    if report.variables.iter().any(is_path) {
+        found.push(if report.set.iter().any(is_path) { CHANGES_PATH } else { USES_PATH });
+    }
+    if has(&["setenvironmentvariable"]) || report.texts.iter().map(|t| t.to_lowercase()).any(|t| t.starts_with("hk") && t.ends_with("\\environment")) {
+        found.push(PATH_FOR_GOOD);
+    }
+    if has(&["getenvironmentvariable", "getenvironmentvariables"]) {
+        found.push(if has(&["path"]) { USES_PATH } else { USES_VARIABLES });
+    }
+    for c in &report.commands {
+        let target = c.program();
+        let args: Vec<String> = c.args.iter().map(|a| a.value.to_lowercase()).collect();
+        if target == "setx" {
+            found.push(PATH_FOR_GOOD);
+        }
+        if RUNS_CODE.contains(&target.as_str()) {
+            found.extend(c.args.iter().filter_map(|a| variables_in(&a.value)));
+        }
+        if target == "cmd" {
+            let parts: Vec<&str> = args.iter().flat_map(|a| a.split([' ', '&', '|', '"', '('])).filter(|part| !part.is_empty()).collect();
+            if parts.iter().any(|part| part.starts_with("path=")) {
+                found.push(CHANGES_PATH);
+            } else if parts.contains(&"path") {
+                found.push(USES_PATH);
+            } else if parts.contains(&"set") && !parts.iter().any(|part| part.contains('=')) {
+                found.push(USES_VARIABLES);
+            }
+        }
+        // These take it as a text, not as a place.
+        if LOOKS.contains(&target.as_str()) || target == "select-string" {
+            continue;
+        }
+        for place in args.iter().filter_map(|a| a.strip_prefix("env:")) {
+            let changes = ["set-item", "set-content", "add-content", "new-item", "clear-item", "remove-item", "rename-item", "copy-item"].contains(&target.as_str());
+            found.push(match place.trim_start_matches(['\\', '/']) {
+                "path" if changes => CHANGES_PATH,
+                "path" => USES_PATH,
+                _ => USES_VARIABLES,
+            });
+        }
+    }
+    found
+}
 
 /// Places outside the folder that a command mentions.
 fn outside(report: &Report, folder: &Folder) -> Vec<String> {
@@ -355,9 +414,7 @@ fn not_safe(c: &Command, report: &Report, folder: &Folder) -> Option<String> {
     }
     if c.kind == "Application" && !is_in(&c.source, folder) {
         let program = target.trim_end_matches(".exe").trim_end_matches(".cmd");
-        // PowerShell reads `-s` as the name of a parameter.
-        let args: Vec<String> = c.args.iter().map(|a| if a.kind == "name" { format!("-{}", a.value) } else { a.value.clone() }).collect();
-        if program == "git" && harmless_git(&args) && plain_repository(folder) {
+        if program == "git" && harmless_git(&c.texts()) && plain_repository(folder) {
             return None;
         }
         let version = matches!(&c.args[..], [a] if a.value == "--version");
@@ -479,7 +536,52 @@ mod tests {
         ];
         for (command, result) in commands.iter().zip(t.check(&commands)) {
             let check = result.unwrap_or_else(|e| panic!("{command}: {e}"));
-            assert_eq!((check.reason, check.warnings), (None, vec![]), "{command}");
+            assert_eq!((check.reason, check.warnings, check.git), (None, vec![], command.starts_with("git ")), "{command}");
+        }
+    }
+
+    #[test]
+    fn git_is_noticed_and_path_always_asks() {
+        let t = Temp::new("git");
+        let git = ["git status", "git.exe log", "ls; git diff", "ls | % { git add $_ }", "mkdir docs; git --version", "$x = git status; $x"];
+        for (command, result) in git.iter().zip(t.check(&git)) {
+            assert!(result.as_ref().is_ok_and(|check| check.git), "{command}: {result:?}");
+        }
+        let hidden = ["cmd /c git push", "cmd /c \"cd src && git push\"", "Start-Process git push", "iex 'git push'"];
+        for (command, result) in hidden.iter().zip(t.check(&hidden)) {
+            let check = result.unwrap();
+            assert!(check.reason.is_some() && check.warnings.iter().any(|w| w == HIDDEN_GIT), "{command}: {:?}", check.warnings);
+        }
+        let path = [
+            ("echo $env:PATH", USES_PATH),
+            ("echo ${env:Path}", USES_PATH),
+            ("\"$env:path\"", USES_PATH),
+            ("$env:Path -split ';'", USES_PATH),
+            ("cat Env:PATH", USES_PATH),
+            ("Get-Item Env:\\Path", USES_PATH),
+            ("[Environment]::GetEnvironmentVariable('Path', 'User')", USES_PATH),
+            ("cmd /c path", USES_PATH),
+            ("cmd /c echo %PATH%", USES_PATH),
+            ("iex '$env:PATH'", USES_PATH),
+            ("ls env:", USES_VARIABLES),
+            ("ls Env:P*", USES_VARIABLES),
+            ("[Environment]::GetEnvironmentVariables()", USES_VARIABLES),
+            ("cmd /c set", USES_VARIABLES),
+            ("$env:PATH = 'C:\\tools;' + $env:PATH; ls", CHANGES_PATH),
+            ("$env:Path += ';C:\\tools'", CHANGES_PATH),
+            ("Set-Item Env:PATH x", CHANGES_PATH),
+            ("cmd /c \"set PATH=x&& dir\"", CHANGES_PATH),
+            ("setx PATH \"$env:PATH;x\"", PATH_FOR_GOOD),
+            ("[Environment]::SetEnvironmentVariable('Path', 'x', 'User')", PATH_FOR_GOOD),
+        ];
+        for ((command, expected), result) in path.iter().zip(t.check(&path.map(|(command, _)| command))) {
+            let check = result.unwrap_or_else(|e| panic!("{command}: {e}"));
+            let notes: Vec<_> = check.warnings.iter().filter(|w| w.contains("PATH")).filter(|w| !w.contains("outside")).collect();
+            assert!(check.reason.is_some() && notes == [expected], "{command}: {:?}", check.warnings);
+        }
+        let other = ["echo path", "Select-String env:path a.txt", "$path = 'src'; ls $path", "Set-Content a.txt path", "Test-Path src", "echo $env:PATHEXT"];
+        for (command, result) in other.iter().zip(t.check(&other)) {
+            assert_eq!(result.unwrap().warnings, Vec::<String>::new(), "{command}");
         }
     }
 
@@ -572,7 +674,7 @@ mod tests {
             return; // there is no other version on this computer
         }
         for (command, result) in new_words.iter().zip(t.check_for(newest(), &new_words)) {
-            assert_eq!(result, Ok(Check { reason: None, warnings: vec![], creates: false, not_found: vec![] }), "{command}");
+            assert_eq!(result, Ok(Check { reason: None, warnings: vec![], creates: false, git: false, not_found: vec![] }), "{command}");
         }
         for (command, result) in not_safe.iter().zip(t.check_for(newest(), &not_safe)) {
             assert!(result.as_ref().map_or(true, |check| check.reason.is_some()), "{command}: {result:?}");
@@ -605,8 +707,8 @@ mod tests {
             ("Copy-Item a.txt C:\\Windows", "Uses C:\\Windows, which is outside"),
             ("Copy-Item a.txt \"$env:TEMP\\x\"", "Uses $env:TEMP, which is outside"),
             ("Copy-Item a.txt ..\\x", "Uses ..\\x, which is outside"),
-            ("setx PATH \"$env:PATH;C:\\tools\"", "Changes environment variables such as PATH for good"),
-            ("[Environment]::SetEnvironmentVariable('Path', 'x', 'User')", "Changes environment variables such as PATH for good"),
+            ("setx PATH \"$env:PATH;C:\\tools\"", "environment variables such as PATH for good"),
+            ("[Environment]::SetEnvironmentVariable('Path', 'x', 'User')", "environment variables such as PATH for good"),
             ("Start-Process notepad -Verb RunAs", "administrator"),
             ("git reset --hard", "not committed"),
             ("git push", "another computer"),

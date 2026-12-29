@@ -72,6 +72,7 @@
         simple = -not $ast.ScriptRequirements -and -not @($nodes | Where-Object { $plain -notcontains $_.GetType().Name -or $_.Background })
         commands = $commands
         unset = $unset
+        set = @($set | Select-Object -Unique)
         variables = @($nodes | Where-Object { $_ -is "$lang.VariableExpressionAst" } | ForEach-Object { "$($_.VariablePath.UserPath)" } | Select-Object -Unique)
         texts = @($nodes | Where-Object { $_ -is "$lang.StringConstantExpressionAst" -or $_ -is "$lang.ExpandableStringExpressionAst" } | ForEach-Object { "$($_.Value)" } | Select-Object -First 300)
         # Everything it could have meant.

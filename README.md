@@ -120,9 +120,14 @@ By default you approve every step. With "Auto-approve safe steps", these run wit
 
 - Listing, reading and searching files with the agent's own tools
 - Creating new files, except hidden ones and kinds that the system can start directly
-- Commands made up only of ones known to just look, such as `Get-ChildItem`, `Get-Content` and `Select-String` on Windows, `ls`, `cat` and `grep` on Linux, and `git status` in an ordinary repository, and creating folders
+- Commands made up only of ones known to just look, such as `Get-ChildItem`, `Get-Content` and `Select-String` on Windows, and `ls`, `cat` and `grep` on Linux, and creating folders
 
 Everything else asks: changing or deleting existing files, running programs or scripts, anything outside the folder, and any command that can't be fully understood in advance. The model can't influence this.
+
+Two things have rules of their own:
+
+- **Git:** every git command asks, even `git status`. "Auto-approve safe git commands" is a separate setting next to the other one, and off by default. It lets git commands that only look, such as `status`, `log`, `diff` and `show`, run without asking in an ordinary repository. `add`, `commit`, `reset`, `push` and all others still ask.
+- **`PATH`:** a command that reads or changes `PATH` always asks, whatever the settings. The question says which of the two it does, and whether the change could stay for good.
 
 On Windows, commands run in the newest PowerShell 7 (or later) on the computer, or in Windows PowerShell 5.1 if there is none. On Linux they run in Bash.
 
