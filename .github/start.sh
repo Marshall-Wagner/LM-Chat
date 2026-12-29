@@ -19,7 +19,7 @@ case $1 in
   deb) apt-get install -y "$package" ;;
   AppImage)
     # It brings nearly everything along, but not what every desktop has.
-    apt-get install -y libgl1 libegl1 libgbm1 libfontconfig1 libharfbuzz0b libfribidi0 libgmp10 fonts-dejavu-core
+    apt-get install -y libgl1 libegl1 libgles2 libgbm1 libfontconfig1 libharfbuzz0b libfribidi0 libgmp10 fonts-dejavu-core
     chmod +x "$package"
     ;;
 esac
