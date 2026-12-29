@@ -18,8 +18,11 @@ fi
 case $1 in
   deb) apt-get install -y "$package" ;;
   AppImage)
-    # It brings nearly everything along, but not what every desktop has.
-    apt-get install -y libgl1 libegl1 libgles2 libgbm1 libfontconfig1 libharfbuzz0b libfribidi0 libgmp10 fonts-dejavu-core
+    # AppImages leave out libraries that every desktop has. These are the ones on their list
+    # that Ubuntu Desktop 24.04, 26.04 and 26.10 all come with.
+    apt-get install -y libasound2t64 libcom-err2 libdrm2 libegl1 libexpat1 libfontconfig1 libfreetype6 libfribidi0 \
+      libgbm1 libgcc-s1 libgl1 libgles2 libgmp10 libgpg-error0 libharfbuzz0b libice6 libpipewire-0.3-0t64 libsm6 \
+      libstdc++6 libusb-1.0-0 libuuid1 libwayland-client0 libx11-6 libx11-xcb1 libxcb-dri3-0 libxcb1 zlib1g fonts-dejavu-core
     chmod +x "$package"
     ;;
 esac
@@ -34,7 +37,15 @@ sleep 25
 import -window root result/window.png
 cat result/output.txt
 
-pgrep -f lm-chat > /dev/null || fail "LM Chat is not running any more."
+if ! pgrep -f lm-chat > /dev/null; then
+  if [ "$1" = AppImage ]; then
+    echo "Libraries that were not found:"
+    "$package" --appimage-extract > /dev/null
+    export LD_LIBRARY_PATH="$PWD/squashfs-root/usr/lib:$PWD/squashfs-root/usr/lib/x86_64-linux-gnu"
+    find squashfs-root -type f \( -name '*.so*' -o -path '*/bin/*' \) -exec ldd {} + 2> /dev/null | grep 'not found' | sort -u || true
+  fi
+  fail "LM Chat is not running any more."
+fi
 colors=$(identify -format %k result/window.png)
 echo "The window has $colors colors."
 [ "$colors" -gt 40 ] || fail "The window is empty."
