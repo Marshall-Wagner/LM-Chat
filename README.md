@@ -63,6 +63,8 @@ LM Studio only knows how much context a model gets once it has loaded it, and th
 
 Argon2id turns the passphrase into a key for AES-256-GCM. The database also needs something to check the passphrase against, and that must not give the key away, so HKDF makes two unrelated values out of the Argon2id result. Only the one for checking is saved. See [crypto.rs](src-tauri/src/crypto.rs) and [vault.rs](src-tauri/src/vault.rs).
 
+The Argon2id settings and the minimum passphrase length follow the OWASP cheat sheets on [password storage](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html) and [authentication](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html). That is not a certification, and no outside expert has reviewed LM Chat.
+
 Locking wipes the key from memory and loads the window again without your chats. Text you had typed but not sent is kept encrypted until you unlock.
 
 Without a passphrase, API keys are still not saved as plain text. Windows encrypts them for your user account, and on Linux they are encrypted with a key from the keyring of the desktop ([keychain.rs](src-tauri/src/keychain.rs)). That helps if someone gets a copy of the database. It doesn't stop other programs that run under your account.
