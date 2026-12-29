@@ -2,6 +2,8 @@
 # start.sh deb|rpm|AppImage: installs the package from the folder "packages", starts LM Chat on
 # a screen that only exists in memory, and checks that it draws its window and saves its data.
 set -eu
+# "::error::" makes GitHub show the reason on the page of the run.
+fail() { echo "::error::$1"; exit 1; }
 package=$(ls "$PWD"/packages/*."$1")
 export HOME=/tmp/home
 mkdir -p "$HOME" result
@@ -22,20 +24,20 @@ case $1 in
     ;;
 esac
 
-start=lm-chat
-[ "$1" = AppImage ] && start="$package --appimage-extract-and-run"
+start=(lm-chat)
+[ "$1" = AppImage ] && start=("$package" --appimage-extract-and-run)
 Xvfb :9 -screen 0 1280x800x24 > /dev/null 2>&1 &
 export DISPLAY=:9
 sleep 2
-dbus-run-session -- $start > result/output.txt 2>&1 &
+dbus-run-session -- "${start[@]}" > result/output.txt 2>&1 &
 sleep 25
 import -window root result/window.png
 cat result/output.txt
 
-pgrep -f lm-chat > /dev/null || { echo "LM Chat is not running any more."; exit 1; }
+pgrep -f lm-chat > /dev/null || fail "LM Chat is not running any more."
 colors=$(identify -format %k result/window.png)
 echo "The window has $colors colors."
-[ "$colors" -gt 40 ] || { echo "The window is empty."; exit 1; }
+[ "$colors" -gt 40 ] || fail "The window is empty."
 data=$HOME/.local/share/com.lmchat.app
-[ -f "$data/lmchat.db" ] || { echo "There is no database."; exit 1; }
-[ "$(stat -c %a "$data")" = 700 ] || { echo "Other users can look into the data folder."; exit 1; }
+[ -f "$data/lmchat.db" ] || fail "There is no database."
+[ "$(stat -c %a "$data")" = 700 ] || fail "Other users can look into the data folder."

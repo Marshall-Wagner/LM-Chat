@@ -37,7 +37,10 @@ jobs:
       - name: Collect the packages
         run: |
           mkdir packages
-          cp src-tauri/target/release/bundle/{deb/*.deb,rpm/*.rpm,appimage/*.AppImage} packages/
+          for file in src-tauri/target/release/bundle/{deb/*.deb,rpm/*.rpm,appimage/*.AppImage}; do
+            name=${file##*/}
+            cp "$file" "packages/${name// /-}" # spaces in file names are a nuisance in the terminal
+          done
           ls -l packages
       - uses: actions/upload-artifact@v7
         with:
