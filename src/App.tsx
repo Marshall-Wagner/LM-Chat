@@ -14,6 +14,7 @@ import {
   PersonaRow,
   ProviderRow,
   ToolInfo,
+  VaultStatus,
   addConversation,
   cherryLook,
   deleteConversation,
@@ -25,8 +26,11 @@ import {
   patchConversation,
   setPlanModel,
   setSetting,
+  takeUnsent,
   vaultStatus,
 } from './lib/api';
+import { keepDraft, unpackDrafts } from './lib/drafts';
+import { DEFAULT_LOCK_AFTER, LOCK_AFTER, lockApp, takePlace, useIdleLock } from './lib/lock';
 import { AGENTS, ASSISTANTS, toPersona } from './lib/presets';
 import { useRuns } from './lib/runs';
 
@@ -45,6 +49,8 @@ const SECTIONS: { id: View; label: string; icon: ReactNode }[] = [
   { id: 'settings', label: 'Settings', icon: icon(<><path d="M4 7h9M17 7h3M4 17h3M11 17h9" /><circle cx="15" cy="7" r="2" /><circle cx="9" cy="17" r="2" /></>) },
 ];
 
+const LOCK_ICON = icon(<><rect x="5" y="11" width="14" height="9" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></>);
+
 const TEXT = {
   chat: {
     heading: 'Chats',
@@ -60,14 +66,21 @@ const TEXT = {
   },
 };
 
+/** Where the user was before the app was locked, which loads the window again. */
+interface Place {
+  view: View;
+  open: Record<Mode, number | null>;
+}
+const before: Place = takePlace() ?? { view: 'chat', open: { chat: null, agent: null } };
+
 export default function App() {
   const [providers, setProviders] = useState<ProviderRow[]>([]);
   const [conversations, setConversations] = useState<ConversationRow[]>([]);
   const [personas, setPersonas] = useState<PersonaRow[]>([]);
   const [tools, setTools] = useState<ToolInfo[]>([]);
-  const [open, setOpen] = useState<Record<Mode, number | null>>({ chat: null, agent: null });
-  const [view, setView] = useState<View>('chat');
-  const [translatorUsed, setTranslatorUsed] = useState(false);
+  const [open, setOpen] = useState(before.open);
+  const [view, setView] = useState(before.view);
+  const [translatorUsed, setTranslatorUsed] = useState(before.view === 'translate');
   const [priceFor, setPriceFor] = useState<PriceFor | null>(null);
   const [renaming, setRenaming] = useState<{ id: number; title: string } | null>(null);
   /** What Cherry Studio has, while the user is asked whether to import it. */
@@ -75,7 +88,9 @@ export default function App() {
   /** Goes up after an import, so that lists are read again. */
   const [imports, setImports] = useState(0);
   // null until we know whether a passphrase is needed
-  const [locked, setLocked] = useState<boolean | null>(null);
+  const [vault, setVault] = useState<VaultStatus | null>(null);
+  const locked = vault && !vault.unlocked;
+  const [lockAfter, setLockAfter] = useState(DEFAULT_LOCK_AFTER);
 
   const { toasts, push, dismiss } = useToasts();
   const onToast = useCallback(
@@ -98,10 +113,26 @@ export default function App() {
   const refreshConversations = useCallback(() => load(listConversations, setConversations), [load]);
   const refreshPersonas = useCallback(() => load(listPersonas, setPersonas), [load]);
 
+  const refreshVault = useCallback(async () => {
+    await load(vaultStatus, setVault);
+    await refreshProviders(); // it also changes how their keys are protected
+  }, [load, refreshProviders]);
+
   useEffect(() => {
-    load(vaultStatus, (s) => setLocked(s.enabled && !s.unlocked));
+    load(vaultStatus, setVault);
     load(listTools, setTools);
+    load(() => getSetting(LOCK_AFTER), (saved) => setLockAfter(Number(saved ?? DEFAULT_LOCK_AFTER)));
   }, [load]);
+
+  const lock = useCallback(
+    (force: boolean) =>
+      lockApp({ view, open } satisfies Place, force).catch((e) => {
+        onToast('err', String(e));
+        load(vaultStatus, setVault);
+      }),
+    [view, open, load, onToast]
+  );
+  useIdleLock(vault?.enabled && vault.unlocked ? lockAfter : 0, Object.values(runs).some((r) => !r.approval), lock);
 
   useEffect(() => {
     if (locked !== false) return;
@@ -133,8 +164,9 @@ export default function App() {
   if (locked) {
     return (
       <LockScreen
-        onUnlock={(notice) => {
-          setLocked(false);
+        onUnlock={async (notice) => {
+          await takeUnsent().then(unpackDrafts).catch((e) => onToast('err', String(e)));
+          setVault({ enabled: true, unlocked: true });
           if (notice) push('warn', notice, 0); // stays until dismissed
         }}
       />
@@ -189,17 +221,23 @@ export default function App() {
     try {
       await deleteConversation(c.id);
       setConversations((cs) => cs.filter((x) => x.id !== c.id));
+      keepDraft(c.id, '');
       if (active?.id === c.id) select(null);
     } catch (e) {
       onToast('err', String(e));
     }
   };
 
+  const lockNow = () => {
+    if (Object.keys(runs).length > 0 && !confirm('A reply is still being written. Lock anyway? It stops, and what is there so far is kept.')) return;
+    lock(true);
+  };
+
   return (
     <div className="app-shell">
       <nav className="rail">
         {SECTIONS.map((s) => (
-          <button key={s.id} className={view === s.id ? 'active' : ''} aria-current={view === s.id} onClick={() => show(s.id)}>
+          <button key={s.id} className={`${s.id} ${view === s.id ? 'active' : ''}`} aria-current={view === s.id} onClick={() => show(s.id)}>
             {s.icon}
             <span>{s.label}</span>
             {s.id === 'agent' && view !== 'agent' && Object.values(runs).some((r) => r.approval) && (
@@ -207,6 +245,12 @@ export default function App() {
             )}
           </button>
         ))}
+        {vault?.enabled && (
+          <button title="Lock LM Chat until the passphrase is entered again" onClick={lockNow}>
+            {LOCK_ICON}
+            <span>Lock</span>
+          </button>
+        )}
       </nav>
 
       {(view === 'chat' || view === 'agent') && (
@@ -282,7 +326,17 @@ export default function App() {
         <main className="main">
           {view === 'settings' ? (
             <ErrorBoundary name="Settings" key="settings">
-              <SettingsView providers={providers} refreshProviders={refreshProviders} priceFor={priceFor} onImported={imported} onToast={onToast} />
+              <SettingsView
+                providers={providers}
+                refreshProviders={refreshProviders}
+                priceFor={priceFor}
+                onImported={imported}
+                encrypted={!!vault?.enabled}
+                onEncryption={refreshVault}
+                lockAfter={lockAfter}
+                onLockAfter={setLockAfter}
+                onToast={onToast}
+              />
             </ErrorBoundary>
           ) : active ? (
             <ErrorBoundary name={text.heading} key={active.id}>

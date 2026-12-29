@@ -7,16 +7,14 @@ import {
   testConnection,
   getSetting,
   setSetting,
-  vaultStatus,
-  vaultSetup,
-  vaultChange,
-  vaultDisable,
+  isExposed,
   providerApiKey,
 } from '../lib/api';
 import { SERVICES } from '../lib/services';
 import CherryImport from './CherryImport';
 import CostsCard, { PriceFor } from './CostsCard';
 import FallbackModelCard from './FallbackModelCard';
+import SecurityCard from './SecurityCard';
 
 interface Props {
   providers: ProviderRow[];
@@ -25,14 +23,21 @@ interface Props {
   priceFor: PriceFor | null;
   /** After chats or translations were imported */
   onImported: () => void;
+  encrypted: boolean;
+  onEncryption: () => Promise<void>;
+  lockAfter: number;
+  onLockAfter: (minutes: number) => void;
   onToast: (kind: 'info' | 'ok' | 'warn' | 'err', text: string) => void;
 }
 
+const EXPOSED =
+  'This address starts with http:// and is outside your home network. Others could read your chats and the API key on ' +
+  'the way there. Use an https:// address if the server has one, or reach it through a VPN.';
 const KINDS = ['openai-compatible', 'lm-studio', 'ollama'];
-/** The same as in vault.rs. */
-const MIN_PASSPHRASE_LEN = 8;
 
-export default function SettingsView({ providers, refreshProviders, priceFor, onImported, onToast }: Props) {
+export default function SettingsView({
+  providers, refreshProviders, priceFor, onImported, encrypted, onEncryption, lockAfter, onLockAfter, onToast,
+}: Props) {
   const [editing, setEditing] = useState<Partial<ProviderRow> | null>(null);
   const [fallbackOrder, setFallbackOrder] = useState<string>('');
   const [fallbackEnabled, setFallbackEnabled] = useState(false);
@@ -45,33 +50,24 @@ export default function SettingsView({ providers, refreshProviders, priceFor, on
   // id is -1 for the unsaved form
   const [testResult, setTestResult] = useState<{ id: number; ok: boolean; text: string } | null>(null);
 
-  const [vaultEnabled, setVaultEnabled] = useState(false);
-  const [newPass, setNewPass] = useState('');
-  const [oldPass, setOldPass] = useState('');
-  const [showChange, setShowChange] = useState(false);
-  const [vaultBusy, setVaultBusy] = useState(false);
-
   useEffect(() => {
     if (priceFor) document.getElementById('costs')?.scrollIntoView();
   }, [priceFor]);
 
+  // Keys saved by an earlier version are protected shortly after the start.
   useEffect(() => {
-    vaultStatus().then((s) => setVaultEnabled(s.enabled)).catch(() => {});
+    if (providers.some((p) => p.key === 'plain')) refreshProviders();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function doVault(fn: () => Promise<void>, okMsg: string) {
-    setVaultBusy(true);
-    try {
-      await fn();
-      onToast('ok', okMsg);
-      setNewPass(''); setOldPass(''); setShowChange(false);
-    } catch (e) {
-      onToast('err', String(e));
-    }
-    // Refresh even after an error: encryption can be on with only the cleanup failing.
-    await vaultStatus().then((s) => setVaultEnabled(s.enabled)).catch(() => {});
-    setVaultBusy(false);
-  }
+  const [exposed, setExposed] = useState(false);
+  useEffect(() => {
+    let current = true;
+    isExposed(baseUrl).then((yes) => current && setExposed(yes)).catch(() => {});
+    return () => {
+      current = false;
+    };
+  }, [baseUrl]);
 
   useEffect(() => {
     getSetting('fallback_order').then((v) => setFallbackOrder(v ?? '')).catch(() => {});
@@ -148,7 +144,11 @@ export default function SettingsView({ providers, refreshProviders, priceFor, on
   };
 
   const testSaved = async (p: ProviderRow) => {
-    await test(p.id, p.base_url, await providerApiKey(p.id).catch(() => ''));
+    try {
+      await test(p.id, p.base_url, await providerApiKey(p.id));
+    } catch (e) {
+      setTestResult({ id: p.id, ok: false, text: String(e) });
+    }
   };
 
   const toggleFallback = async (on: boolean) => {
@@ -219,6 +219,7 @@ export default function SettingsView({ providers, refreshProviders, priceFor, on
           <div className="provider-item" key={p.id}>
             <span className="name">{p.name}</span>
             <span className="url mono">{p.base_url}</span>
+            {p.exposed && <span className="badge warn" title={EXPOSED}>Not encrypted</span>}
             <span className="badge">{p.kind}</span>
             {testResult && testResult.id === p.id && (
               <span className={`badge ${testResult.ok ? 'ok' : 'err'}`}>{testResult.text}</span>
@@ -248,16 +249,22 @@ export default function SettingsView({ providers, refreshProviders, priceFor, on
               <label>Base URL</label>
               <input type="text" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="http://localhost:1234/v1" />
             </div>
+            {exposed && (
+              <div className="form-row">
+                <label />
+                <span className="hint warning" role="alert">{EXPOSED}</span>
+              </div>
+            )}
             <div className="form-row">
               <label>API key</label>
-              <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={editing.api_key_enc ? '•••••••• (saved, type to replace)' : service?.keys ? 'Needed for this service' : 'Optional'} />
+              <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={editing.key && editing.key !== 'none' ? '•••••••• (saved, type to replace)' : service?.keys ? 'Needed for this service' : 'Optional'} />
             </div>
             {service?.keys && (
               <div className="form-row">
                 <label />
                 <span className="hint">
-                  Get a key at <span className="mono">{service.keys}</span>. {service.note} The key is stored on this computer. Turn on
-                  encryption below to protect it.
+                  Get a key at <span className="mono">{service.keys}</span>. {service.note} It is saved on this computer,{' '}
+                  {encrypted ? 'encrypted with your passphrase' : 'protected by your user account'}.
                 </span>
               </div>
             )}
@@ -317,78 +324,14 @@ export default function SettingsView({ providers, refreshProviders, priceFor, on
       <CostsCard key={priceFor ? `${priceFor.providerId} ${priceFor.model}` : ''} providers={providers} initial={priceFor} onToast={onToast} />
       <CherryImport onImported={onImported} onToast={onToast} />
 
-      <div className="card">
-        <h3>Security</h3>
-        {!vaultEnabled ? (
-          <>
-            <p style={{ color: 'var(--muted)', marginTop: 0 }}>
-              Encrypts chats, translations, system prompts and API keys with AES-256-GCM. The key is derived from your
-              passphrase with Argon2id and is never written to disk.
-            </p>
-            <div className="form-row">
-              <label>Passphrase</label>
-              <input type="password" value={newPass} onChange={(e) => setNewPass(e.target.value)} placeholder={`At least ${MIN_PASSPHRASE_LEN} characters`} />
-            </div>
-            <div className="form-row">
-              <label />
-              <button
-                className="primary"
-                disabled={vaultBusy || newPass.length < MIN_PASSPHRASE_LEN}
-                onClick={() => doVault(() => vaultSetup(newPass), 'Encryption enabled.')}
-              >
-                {vaultBusy ? 'Working…' : 'Enable encryption'}
-              </button>
-            </div>
-            <p style={{ color: 'var(--muted)', fontSize: 12, marginBottom: 0 }}>
-              If you forget your passphrase, your data cannot be recovered.
-            </p>
-          </>
-        ) : (
-          <>
-            <p style={{ color: 'var(--muted)', marginTop: 0 }}>
-              Encryption is <strong>on</strong>. You'll be asked for your passphrase each time the app starts.
-            </p>
-            {!showChange ? (
-              <div className="form-row">
-                <label />
-                <button onClick={() => setShowChange(true)}>Change passphrase</button>
-                <button
-                  className="danger"
-                  disabled={vaultBusy}
-                  onClick={() => {
-                    const p = prompt('Enter your current passphrase to disable encryption:');
-                    if (p !== null) doVault(() => vaultDisable(p), 'Encryption disabled. Data is now stored as plaintext.');
-                  }}
-                >
-                  Disable encryption
-                </button>
-              </div>
-            ) : (
-              <>
-                <div className="form-row">
-                  <label>Current</label>
-                  <input type="password" value={oldPass} onChange={(e) => setOldPass(e.target.value)} />
-                </div>
-                <div className="form-row">
-                  <label>New</label>
-                  <input type="password" value={newPass} onChange={(e) => setNewPass(e.target.value)} placeholder={`At least ${MIN_PASSPHRASE_LEN} characters`} />
-                </div>
-                <div className="form-row">
-                  <label />
-                  <button
-                    className="primary"
-                    disabled={vaultBusy || oldPass.length === 0 || newPass.length < MIN_PASSPHRASE_LEN}
-                    onClick={() => doVault(() => vaultChange(oldPass, newPass), 'Passphrase changed.')}
-                  >
-                    {vaultBusy ? 'Working…' : 'Change passphrase'}
-                  </button>
-                  <button disabled={vaultBusy} onClick={() => setShowChange(false)}>Cancel</button>
-                </div>
-              </>
-            )}
-          </>
-        )}
-      </div>
+      <SecurityCard
+        encrypted={encrypted}
+        lockAfter={lockAfter}
+        onLockAfter={onLockAfter}
+        providers={providers}
+        onChanged={onEncryption}
+        onToast={onToast}
+      />
     </div>
   );
 }

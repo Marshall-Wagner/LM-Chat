@@ -15,6 +15,7 @@ import {
   translate,
   translatorPrompt,
 } from '../lib/api';
+import { draftOf, keepDraft } from '../lib/drafts';
 import { useModels } from '../lib/models';
 import { about } from '../lib/money';
 import { LANGUAGES, TRANSLATOR_PROMPT } from '../lib/translator';
@@ -42,7 +43,8 @@ export default function TranslateView({ hidden, imports, providers, onToast }: P
   const [settings, setSettings] = useState<Settings>({ providerId: -1, model: '', from: '', to: 'English', history: false });
   const [prompt, setPrompt] = useState(TRANSLATOR_PROMPT);
   const [history, setHistory] = useState<TranslationRow[]>([]);
-  const [input, setInput] = useState('');
+  const [input, setInput] = useState(() => draftOf(TRANSLATION).text);
+  useEffect(() => keepDraft(TRANSLATION, input), [input]);
   const [output, setOutput] = useState('');
   /** Speed and cost of the last translation. */
   const [stats, setStats] = useState('');

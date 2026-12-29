@@ -7,8 +7,11 @@ export interface ProviderRow {
   id: number;
   name: string;
   base_url: string;
-  api_key_enc: string;
   kind: string;
+  /** How the saved API key is protected */
+  key: 'none' | 'plain' | 'system' | 'passphrase';
+  /** Others could read along on the way to this server. */
+  exposed: boolean;
 }
 
 export type Mode = 'chat' | 'agent';
@@ -114,6 +117,9 @@ export const updateProvider = (id: number, name: string, baseUrl: string, apiKey
 export const deleteProvider = (id: number) => invoke<void>('delete_provider', { id });
 
 export const providerApiKey = (id: number) => invoke<string>('provider_api_key', { id });
+
+/** Whether others could read along on the way to an address. */
+export const isExposed = (baseUrl: string) => invoke<boolean>('is_exposed', { baseUrl });
 
 export const testConnection = (baseUrl: string, apiKey: string) =>
   invoke<number>('test_connection', { baseUrl, apiKey });
@@ -381,6 +387,12 @@ export const vaultSetup = (passphrase: string) => invoke<void>('vault_setup', { 
 
 /** Resolves to a notice to show the user, or null. */
 export const vaultUnlock = (passphrase: string) => invoke<string | null>('vault_unlock', { passphrase });
+
+/** Without `force` it does nothing and resolves to false while a reply is being written. */
+export const vaultLock = (unsent: string, force: boolean) => invoke<boolean>('vault_lock', { unsent, force });
+
+/** What was given to `vaultLock`, once. Empty if there is nothing. */
+export const takeUnsent = () => invoke<string>('take_unsent');
 
 export const vaultChange = (oldPassphrase: string, newPassphrase: string) =>
   invoke<void>('vault_change', { oldPassphrase, newPassphrase });

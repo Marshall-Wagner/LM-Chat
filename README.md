@@ -46,7 +46,7 @@ A separate screen translates between two languages and keeps a history.
 
 - Your own assistants, agents and slash commands, each with its own instructions
 - Estimated costs per reply, chat and month, from a public price list ([models.dev](https://models.dev)) or prices you type in
-- Optional passphrase encryption for chats, translations, instructions and API keys
+- Optional passphrase encryption for chats, translations, instructions and API keys, with a Lock button and a lock after some idle time
 - If you want, another provider takes over when one fails, and another model when an agent gets stuck
 - Import of chats and translations from [Cherry Studio 2](#import-from-cherry-studio)
 - Speed of each reply, adjustable temperature, image attachments, quoting, and a Stop button that keeps what is there so far
@@ -62,6 +62,10 @@ LM Studio only knows how much context a model gets once it has loaded it, and th
 ### Encryption
 
 Argon2id turns the passphrase into a key for AES-256-GCM. The database also needs something to check the passphrase against, and that must not give the key away, so HKDF makes two unrelated values out of the Argon2id result. Only the one for checking is saved. See [crypto.rs](src-tauri/src/crypto.rs) and [vault.rs](src-tauri/src/vault.rs).
+
+Locking wipes the key from memory and loads the window again without your chats. Text you had typed but not sent is kept encrypted until you unlock.
+
+Without a passphrase, API keys are still not saved as plain text. Windows encrypts them for your user account, and on Linux they are encrypted with a key from the keyring of the desktop ([keychain.rs](src-tauri/src/keychain.rs)). That helps if someone gets a copy of the database. It doesn't stop other programs that run under your account.
 
 ### Agents
 
@@ -153,7 +157,11 @@ LM Chat asks once whether to import if it finds Cherry Studio 2 on the computer.
 
 ### Your data
 
-Everything is stored in a SQLite database on your computer, in plaintext unless you turn on encryption under Settings. Server addresses, model names, chat titles, names of assistants and commands, agents' folder paths, prices and costs are never encrypted.
+Everything is stored in a SQLite database on your computer. Unless you turn on encryption under Settings, all of it except the API keys is plaintext. If a Linux system has no keyring, the API keys are too, and Settings tells you so.
+
+The passphrase needs at least 15 characters. Once it is set, LM Chat locks itself after 15 minutes without input, which you can change or turn off. Server addresses, model names, chat titles, names of assistants and commands, agents' folder paths, prices and costs are never encrypted.
+
+Connections use HTTPS if the server's address starts with `https://`. LM Chat warns about `http://` addresses outside your home network, because others could read chats and the API key on the way.
 
 LM Chat has no account and no usage tracking. It connects to the servers you add, and to models.dev when you load the price list. Commands you allow an agent to run can connect to anything.
 
@@ -165,6 +173,7 @@ LM Chat has no account and no usage tracking. It connects to the servers you add
 - Long chats lose their oldest messages. There is no summary of them
 - If a server doesn't say how much context a model has and LM Chat doesn't know the model either, it assumes 8k. Click the number at the top to change it
 - On Windows, overlay programs such as RivaTuner Statistics Server can crash the web view. LM Chat recovers, and gives up after several crashes in a minute
+- Locking ends a running agent that waits for your approval. What it did so far stays in the chat
 - The installer is not signed, so Windows may warn about it
 
 ## License

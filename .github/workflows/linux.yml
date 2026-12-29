@@ -24,7 +24,7 @@ jobs:
       - name: Install the libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libxdo-dev patchelf xdg-utils fontconfig fonts-dejavu-core
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libxdo-dev patchelf xdg-utils fontconfig fonts-dejavu-core gnome-keyring dbus
       - run: npm ci
       - run: npm run build
       - name: Run the tests
@@ -44,6 +44,13 @@ jobs:
           name: packages
           path: packages
           if-no-files-found: error
+      - name: Test the keyring
+        # Last, so that there are packages to try even if this fails.
+        working-directory: src-tauri
+        run: |
+          dbus-run-session -- bash -c '
+            echo -n test | gnome-keyring-daemon --unlock --components=secrets
+            cargo test --locked the_real_keyring -- --ignored'
 
   start:
     needs: build

@@ -16,12 +16,11 @@ export function useModels(
     if (!provider) return;
     let cancelled = false;
     (async () => {
-      const key = await providerApiKey(provider.id).catch(() => '');
       // LM Studio can take a moment to respond, so try twice.
       let error: unknown;
       for (let attempt = 0; attempt < 2 && !cancelled; attempt++) {
         try {
-          const list = await fetchModels(provider.base_url, key);
+          const list = await fetchModels(provider.base_url, await providerApiKey(provider.id));
           if (cancelled) return;
           setModels(list);
           listed.current = provider;

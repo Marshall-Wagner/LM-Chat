@@ -20,6 +20,7 @@ use hkdf::Hkdf;
 use rand::RngCore;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
@@ -29,15 +30,15 @@ const T_COST: u32 = 2;
 const PARALLELISM: u32 = 1;
 
 /// Stretch a passphrase into the raw argon2id output (32 bytes).
-pub fn derive_key(passphrase: &str, salt: &[u8]) -> [u8; 32] {
+pub fn derive_key(passphrase: &str, salt: &[u8]) -> Zeroizing<[u8; 32]> {
     let argon2 = Argon2::new(
         argon2::Algorithm::Argon2id,
         argon2::Version::V0x13,
         argon2::Params::new(M_COST, T_COST, PARALLELISM, Some(32)).expect("valid params"),
     );
-    let mut out = [0u8; 32];
+    let mut out = Zeroizing::new([0u8; 32]);
     argon2
-        .hash_password_into(passphrase.as_bytes(), salt, &mut out)
+        .hash_password_into(passphrase.as_bytes(), salt, &mut *out)
         .expect("argon2 hashing failed");
     out
 }
@@ -56,7 +57,7 @@ pub struct VaultKeys {
     pub crypto: Crypto,
     /// Safe to store: reveals neither the passphrase nor the encryption key.
     pub verifier: [u8; 32],
-    raw: [u8; 32],
+    raw: Zeroizing<[u8; 32]>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -85,28 +86,24 @@ impl VaultKeys {
     }
 }
 
-fn to_array<const N: usize>(bytes: &[u8]) -> [u8; N] {
-    bytes.try_into().expect("array length mismatch")
-}
-
 pub fn new_salt() -> [u8; SALT_LEN] {
     let mut s = [0u8; SALT_LEN];
     rand::thread_rng().fill_bytes(&mut s);
     s
 }
 
+/// The key is wiped from memory when this is dropped.
 pub struct Crypto {
-    key: [u8; 32],
+    key: Zeroizing<[u8; 32]>,
 }
 
 impl Crypto {
     pub fn new(key: [u8; 32]) -> Self {
-        Self { key }
+        Self { key: Zeroizing::new(key) }
     }
 
     fn cipher(&self) -> Aes256Gcm {
-        let key_array = to_array::<32>(&self.key);
-        Aes256Gcm::new((&key_array).into())
+        Aes256Gcm::new((&*self.key).into())
     }
 
     /// Returns "hex(nonce):hex(ciphertext)".
@@ -137,7 +134,7 @@ impl Crypto {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
@@ -149,7 +146,7 @@ pub fn looks_encrypted(s: &str) -> bool {
         .is_some_and(|(n, c)| n.len() == NONCE_LEN * 2 && c.len() >= TAG_LEN * 2 && is_hex(n) && is_hex(c))
 }
 
-fn unhex(s: &str) -> Result<Vec<u8>, String> {
+pub fn unhex(s: &str) -> Result<Vec<u8>, String> {
     // Slicing below is by byte, so non-ASCII text would panic.
     if s.len() % 2 != 0 || !s.is_ascii() {
         return Err("not a hex string".into());
@@ -176,7 +173,7 @@ mod tests {
         let salt = new_salt();
         let keys = VaultKeys::derive("correct horse", &salt);
         assert_eq!(keys.check(&keys.verifier), Some(Verified::Current));
-        assert_eq!(keys.check(&derive_key("correct horse", &salt)), Some(Verified::Legacy));
+        assert_eq!(keys.check(derive_key("correct horse", &salt).as_slice()), Some(Verified::Legacy));
         assert_eq!(VaultKeys::derive("wrong horse", &salt).check(&keys.verifier), None);
         assert_eq!(keys.check(&[]), None);
     }

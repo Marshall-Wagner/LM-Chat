@@ -1,7 +1,8 @@
 // Client for OpenAI-compatible servers: model list and streaming chat.
 
-use crate::responses;
+use crate::{prices, responses};
 use futures_util::StreamExt;
+use reqwest::redirect;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -44,9 +45,32 @@ fn endpoint(base_url: &str, path: &str) -> String {
     if versioned { format!("{url}/{path}") } else { format!("{url}/v1/{path}") }
 }
 
+/// Whether others could read what is sent to an address: it has no encryption and is
+/// not in the home network.
+pub fn is_exposed(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url.trim()) else { return false };
+    url.scheme() == "http" && !prices::is_local(url.host_str().unwrap_or_default())
+}
+
+/// Follows redirects like any other, but not from an encrypted address to an unencrypted one.
+fn client() -> Result<reqwest::Client, String> {
+    let policy = redirect::Policy::custom(|next| {
+        if next.previous().last().is_some_and(|from| loses_encryption(from, next.url())) {
+            next.error("the server wanted to continue without encryption")
+        } else {
+            redirect::Policy::default().redirect(next)
+        }
+    });
+    reqwest::Client::builder().redirect(policy).build().map_err(|e| e.to_string())
+}
+
+fn loses_encryption(from: &reqwest::Url, to: &reqwest::Url) -> bool {
+    from.scheme() == "https" && to.scheme() != "https"
+}
+
 /// Fetch the model list from an OpenAI-compatible server.
 pub async fn fetch_models(base_url: &str, api_key: &str) -> Result<Vec<ModelInfo>, String> {
-    let client = reqwest::Client::new();
+    let client = client()?;
     let get = |url: &str| {
         let req = client.get(url);
         if api_key.is_empty() { req } else { req.bearer_auth(api_key) }
@@ -213,7 +237,7 @@ pub async fn chat_stream(
 ) -> Result<Reply, String> {
     // OpenAI's newer models only take tools through its other interface.
     let use_responses = tools.is_some() && on_host(base_url, "api.openai.com");
-    let client = reqwest::Client::new();
+    let client = client()?;
     let (url, mut payload) = if use_responses {
         (endpoint(base_url, "responses"), responses::payload(model, messages, temperature, tools))
     } else {
@@ -429,6 +453,20 @@ pub fn raw_body(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connections_without_encryption() {
+        for url in ["http://api.example.com/v1", " HTTP://8.8.8.8:1234/v1", "http://localhost@evil.example/v1", "http://evil.example?x.local"] {
+            assert!(is_exposed(url), "{url}");
+        }
+        for url in ["https://api.example.com/v1", "http://localhost:1234/v1", "http://192.168.1.20:1234", "http://my-pc:1234/v1", "http://[::1]:1234", "", "api.example.com"] {
+            assert!(!is_exposed(url), "{url}");
+        }
+        let url = |text: &str| reqwest::Url::parse(text).unwrap();
+        assert!(loses_encryption(&url("https://a.example/v1"), &url("http://a.example/v1")));
+        assert!(!loses_encryption(&url("http://a.example/v1"), &url("https://a.example/v1")));
+        assert!(!loses_encryption(&url("https://a.example/v1"), &url("https://b.example/v1")));
+    }
 
     #[test]
     fn addresses_with_and_without_a_version() {

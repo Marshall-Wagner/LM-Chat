@@ -1,8 +1,10 @@
 // SQLite storage layer. When the vault is enabled, the columns in `SENSITIVE`
-// hold AES-256-GCM ciphertext produced by `crypto::Crypto`; otherwise plaintext.
+// hold AES-256-GCM ciphertext produced by `crypto::Crypto`; otherwise plaintext, except
+// for API keys, which `keychain` protects then.
 
 use crate::cherry::{Chat, Translation};
 use crate::crypto::{looks_encrypted, Crypto};
+use crate::keychain;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -11,12 +13,13 @@ pub struct Db {
     conn: Connection,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Not serializable, so that the API key can't end up in the window by accident.
+#[derive(Debug, Clone)]
 pub struct ProviderRow {
     pub id: i64,
     pub name: String,
     pub base_url: String,
-    /// encrypted api key (may be empty)
+    /// For `Store::dec_key` (may be empty)
     pub api_key_enc: String,
     pub kind: String, // "openai" | "ollama" | ...
 }
@@ -229,6 +232,7 @@ impl Db {
         let sql_err = |e: rusqlite::Error| e.to_string();
         let tx = self.conn.transaction().map_err(sql_err)?;
         for (table, col) in SENSITIVE {
+            let api_keys = table == "providers";
             let rows: Vec<(i64, String)> = tx
                 .prepare(&format!("SELECT id, {col} FROM {table} WHERE {col} <> ''"))
                 .map_err(sql_err)?
@@ -239,18 +243,21 @@ impl Db {
             let mut update = tx.prepare(&format!("UPDATE {table} SET {col}=?1 WHERE id=?2")).map_err(sql_err)?;
             for (id, stored) in rows {
                 let plain = match old {
-                    Some(c) if looks_encrypted(&stored) => match c.decrypt(&stored) {
-                        Ok(plain) => plain,
-                        // It was damaged before. The rest can still be converted.
-                        Err(e) => {
-                            eprintln!("vault: {table}.{col} row {id} could not be decrypted and was left as it is: {e}");
-                            continue;
-                        }
-                    },
-                    _ => stored,
+                    Some(c) if looks_encrypted(&stored) => c.decrypt(&stored),
+                    _ if api_keys => keychain::reveal(&stored),
+                    _ => Ok(stored),
+                };
+                let plain = match plain {
+                    Ok(plain) => plain,
+                    // It was unreadable before. The rest can still be converted.
+                    Err(e) => {
+                        eprintln!("vault: {table}.{col} row {id} could not be read and was left as it is: {e}");
+                        continue;
+                    }
                 };
                 let value = match new {
                     Some((c, _, _)) => c.encrypt(&plain)?,
+                    None if api_keys => keychain::protect(&plain),
                     None => plain,
                 };
                 update.execute(params![value, id]).map_err(sql_err)?;

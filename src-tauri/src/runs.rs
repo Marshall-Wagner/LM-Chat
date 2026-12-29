@@ -52,6 +52,17 @@ impl Runs {
         self.0.lock().unwrap().active.values().for_each(AbortHandle::abort);
     }
 
+    /// Whether nothing is running, including replies that were stopped but not saved yet.
+    pub fn is_idle(&self) -> bool {
+        self.0.lock().unwrap().active.is_empty()
+    }
+
+    /// Whether a reply is making progress, and not waiting for the user.
+    pub fn is_writing(&self) -> bool {
+        let inner = self.0.lock().unwrap();
+        inner.active.keys().any(|conversation| !inner.waiting.contains_key(conversation))
+    }
+
     /// Register a question. Returns its id and where the answer arrives.
     pub fn ask(&self, conversation: i64) -> (u64, oneshot::Receiver<Answer>) {
         let (sender, receiver) = oneshot::channel();
@@ -88,6 +99,20 @@ mod tests {
         assert!(registration.handle().is_aborted());
         drop(running);
         assert!(runs.begin(1).is_ok());
+    }
+
+    #[test]
+    fn a_question_is_not_progress() {
+        let runs = Runs::default();
+        assert!(runs.is_idle() && !runs.is_writing());
+        let (running, _registration) = runs.begin(1).unwrap();
+        assert!(!runs.is_idle() && runs.is_writing());
+        let (id, _answer) = runs.ask(1);
+        assert!(!runs.is_idle() && !runs.is_writing());
+        runs.answer(1, id, Answer::Once).unwrap();
+        assert!(runs.is_writing());
+        drop(running);
+        assert!(runs.is_idle() && !runs.is_writing());
     }
 
     #[test]

@@ -28,6 +28,7 @@ import {
   stopReply,
   trimMessages,
 } from '../lib/api';
+import { draftOf, keepDraft } from '../lib/drafts';
 import { Command, commandsFor, isBuiltIn, parseCommand, typedName } from '../lib/commands';
 import { useModels } from '../lib/models';
 import { about, dollars } from '../lib/money';
@@ -100,7 +101,7 @@ export default function ChatView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [saved, run?.request, run?.before, conversation.id]
   );
-  const [input, setInput] = useState('');
+  const [input, setInput] = useState(() => draftOf(conversation.id).text);
 
   const [temperature, setTemperature] = useState(conversation.temperature ?? DEFAULT_TEMPERATURE);
   const systemPrompt = conversation.system_prompt;
@@ -132,7 +133,8 @@ export default function ChatView({
   const providerId = provider?.id ?? -1;
 
   // Data URLs, appended to the message text as markdown images.
-  const [attachments, setAttachments] = useState<string[]>([]);
+  const [attachments, setAttachments] = useState(() => draftOf(conversation.id).images);
+  useEffect(() => keepDraft(conversation.id, input, attachments), [conversation.id, input, attachments]);
 
   const [ctxSize, setCtxSize] = useState(DEFAULT_CONTEXT);
   const scrollRef = useRef<HTMLDivElement>(null);

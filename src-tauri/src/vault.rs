@@ -7,8 +7,16 @@
 use crate::crypto::{self, Crypto, VaultKeys, Verified};
 use crate::cherry::{Chat, Translation};
 use crate::db::Db;
+use crate::keychain;
 
-const MIN_PASSPHRASE_LEN: usize = 8;
+/// What OWASP recommends if there is no second factor. Vaults made with a shorter one before still open.
+const MIN_PASSPHRASE_LEN: usize = 15;
+
+/// Parts that make a passphrase longer but hardly any harder to guess.
+const COMMON_WORDS: [&str; 14] = [
+    "password", "passphrase", "passwort", "qwertyuiop", "qwerty", "asdfghjkl", "zxcvbnm", "letmein", "welcome", "iloveyou",
+    "admin", "secret", "lmchat", "lm chat",
+];
 
 enum Key {
     /// Encryption is not enabled; values are stored as plaintext.
@@ -36,8 +44,8 @@ pub struct Store {
 
 #[derive(serde::Serialize)]
 pub struct VaultStatus {
-    enabled: bool,
-    unlocked: bool,
+    pub enabled: bool,
+    pub unlocked: bool,
 }
 
 impl Store {
@@ -73,6 +81,64 @@ impl Store {
         }
     }
 
+    /// Like `enc`, for API keys. Without a passphrase, the system protects them.
+    pub fn enc_key(&self, plain: &str) -> Result<String, String> {
+        match self.key {
+            Key::Off if !plain.is_empty() => Ok(keychain::protect(plain)),
+            _ => self.enc(plain),
+        }
+    }
+
+    /// Read back an API key stored with `enc_key`.
+    pub fn dec_key(&self, stored: &str) -> Result<String, String> {
+        match self.key {
+            // Turning encryption on leaves a key alone if it can't be read at that time.
+            Key::Off | Key::Unlocked(_) if !crypto::looks_encrypted(stored) => keychain::reveal(stored),
+            _ => self.dec(stored),
+        }
+        .map_err(|e| format!("Could not read the saved API key: {e}"))
+    }
+
+    /// How a stored API key is protected: none (there is no key) | passphrase | system | plain
+    pub fn key_protection(&self, stored: &str) -> &'static str {
+        match stored {
+            "" => "none",
+            _ if keychain::is_protected(stored) => "system",
+            _ if self.status().enabled && crypto::looks_encrypted(stored) => "passphrase",
+            _ => "plain",
+        }
+    }
+
+    /// Whether the keyring of the system is needed to read the saved API keys.
+    pub fn reads_keyring(&self) -> Result<bool, String> {
+        Ok(self.db.list_providers()?.iter().any(|p| keychain::is_protected(&p.api_key_enc)))
+    }
+
+    /// Whether `protect_keys` has something to do.
+    pub fn has_plain_keys(&self) -> Result<bool, String> {
+        Ok(matches!(self.key, Key::Off) && self.db.list_providers()?.iter().any(|p| self.key_protection(&p.api_key_enc) == "plain"))
+    }
+
+    /// Protect the API keys that earlier versions saved as plain text.
+    pub fn protect_keys(&self) -> Result<(), String> {
+        if !self.has_plain_keys()? {
+            return Ok(());
+        }
+        let mut changed = false;
+        for p in self.db.list_providers()? {
+            if self.key_protection(&p.api_key_enc) != "plain" {
+                continue;
+            }
+            let value = keychain::protect(&p.api_key_enc);
+            if keychain::is_protected(&value) {
+                self.db.update_provider(p.id, &p.name, &p.base_url, &value, &p.kind)?;
+                changed = true;
+            }
+        }
+        // The plain text may still be in unused parts of the file.
+        if changed { self.db.vacuum() } else { Ok(()) }
+    }
+
     pub fn status(&self) -> VaultStatus {
         VaultStatus {
             enabled: !matches!(self.key, Key::Off),
@@ -82,7 +148,7 @@ impl Store {
 
     /// Enable encryption and encrypt all existing data.
     pub fn setup(&mut self, passphrase: &str) -> Result<(), String> {
-        check_length(passphrase)?;
+        check_passphrase(passphrase)?;
         if !matches!(self.key, Key::Off) {
             return Err("encryption is already enabled".into());
         }
@@ -112,14 +178,21 @@ impl Store {
         }))
     }
 
+    /// Forget the key until the passphrase is entered again.
+    pub fn lock(&mut self) {
+        if !matches!(self.key, Key::Off) {
+            self.key = Key::Locked;
+        }
+    }
+
     pub fn change(&mut self, old: &str, new: &str) -> Result<(), String> {
-        check_length(new)?;
+        check_passphrase(new)?;
         let (keys, _) = self.verify(old)?;
         self.rekey(Some(&keys.crypto), new)?;
         self.wipe_old_data()
     }
 
-    /// Disable encryption and store everything as plaintext again.
+    /// Disable encryption and store everything as plaintext again, except for API keys.
     pub fn disable(&mut self, passphrase: &str) -> Result<(), String> {
         let (keys, _) = self.verify(passphrase)?;
         self.db.rekey(Some(&keys.crypto), None)?;
@@ -150,11 +223,27 @@ impl Store {
     }
 }
 
-fn check_length(passphrase: &str) -> Result<(), String> {
-    if passphrase.len() < MIN_PASSPHRASE_LEN {
-        return Err(format!("Passphrase must be at least {MIN_PASSPHRASE_LEN} characters"));
+fn check_passphrase(passphrase: &str) -> Result<(), String> {
+    if passphrase.chars().count() < MIN_PASSPHRASE_LEN {
+        return Err(format!("The passphrase needs at least {MIN_PASSPHRASE_LEN} characters. Four or more random words are a good choice."));
+    }
+    if too_simple(passphrase) {
+        return Err("This passphrase is easy to guess. Four or more random words are a good choice.".into());
     }
     Ok(())
+}
+
+/// Finds only the plainest cases, such as "aaaaaaaaaaaaaaa", "123456789012345" and "passwordpassword".
+fn too_simple(passphrase: &str) -> bool {
+    let mut text = passphrase.to_lowercase();
+    for word in COMMON_WORDS {
+        text = text.replace(word, "");
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let repeats = (1..=chars.len() / 2).any(|n| chars.iter().skip(n).zip(&chars).all(|(a, b)| a == b));
+    // Neighbours in the alphabet, or the same character again, add next to nothing.
+    let steps = chars.windows(2).filter(|w| (w[0] as i64 - w[1] as i64).abs() > 1).count();
+    repeats || steps < 7
 }
 
 #[cfg(test)]
@@ -178,7 +267,7 @@ mod tests {
     }
 
     fn assert_readable(s: &Store) {
-        assert_eq!(s.dec(&s.db.list_providers().unwrap()[0].api_key_enc).unwrap(), "sk-key");
+        assert_eq!(s.dec_key(&s.db.list_providers().unwrap()[0].api_key_enc).unwrap(), "sk-key");
         let persona = &s.db.list_personas().unwrap()[0];
         assert_eq!((s.dec(&persona.system_prompt).unwrap().as_str(), persona.tools.len()), ("persona prompt", 2));
         assert_eq!(s.dec(&s.db.list_conversations().unwrap()[0].system_prompt).unwrap(), "chat prompt");
@@ -201,32 +290,96 @@ mod tests {
     fn full_lifecycle_keeps_data() {
         let tmp = TempDb::new("lifecycle");
         let mut s = filled(&tmp);
-        s.setup("first passphrase").unwrap();
+        s.setup("maple canyon orbit").unwrap();
         assert_all_encrypted(&s);
         assert_readable(&s);
-        assert!(s.setup("again").is_err());
+        assert!(s.setup("another good passphrase").unwrap_err().contains("already"));
+        s.lock();
+        assert!(s.status().enabled && !s.status().unlocked);
+        assert!(s.enc("x").is_err() && s.enc_key("x").is_err());
+        assert!(s.dec(&s.db.list_messages(1).unwrap()[0].content_enc).is_err());
+        assert!(s.dec_key(&s.db.list_providers().unwrap()[0].api_key_enc).is_err());
+        assert_eq!(s.unlock("maple canyon orbit"), Ok(None));
+        assert_readable(&s);
         drop(s);
 
         let mut s = Store::new(tmp.open()).unwrap();
         assert!(!s.status().unlocked);
         assert!(s.enc("x").is_err(), "must not store plaintext while locked");
         assert!(s.unlock("wrong").is_err());
-        assert_eq!(s.unlock("first passphrase"), Ok(None));
+        assert_eq!(s.unlock("maple canyon orbit"), Ok(None));
         assert_readable(&s);
 
-        assert!(s.change("wrong", "second passphrase").is_err());
-        s.change("first passphrase", "second passphrase").unwrap();
+        assert!(s.change("wrong", "velvet harbor tulip").is_err());
+        s.change("maple canyon orbit", "velvet harbor tulip").unwrap();
         assert_all_encrypted(&s);
         assert_readable(&s);
         drop(s);
 
         let mut s = Store::new(tmp.open()).unwrap();
-        assert!(s.unlock("first passphrase").is_err());
-        s.unlock("second passphrase").unwrap();
-        s.disable("second passphrase").unwrap();
+        assert!(s.unlock("maple canyon orbit").is_err());
+        s.unlock("velvet harbor tulip").unwrap();
+        s.disable("velvet harbor tulip").unwrap();
         assert!(!s.status().enabled);
         assert_readable(&s);
         assert_eq!(s.db.list_messages(1).unwrap()[0].content_enc, "plain");
+        s.lock();
+        assert!(s.status().unlocked, "there is nothing to lock without a passphrase");
+    }
+
+    #[test]
+    fn passphrases_that_are_too_weak() {
+        for weak in ["", "short", "fourteen chars", "ééééééééééééé", "aaaaaaaaaaaaaaaaaaaa", "123456789012345678", "abcdefghijklmnopqrst",
+            "passwordpassword", "MyPassword12345", "qwertyuiop123456", "abc123abc123abc123", "x7!x7!x7!x7!x7!x7!"]
+        {
+            assert!(check_passphrase(weak).is_err(), "{weak}");
+        }
+        for good in ["maple canyon orbit", "correct horse battery staple", "Tr0ub4dor&3-xK9q", "грушевый компот зимой", "my password is a purple whale"] {
+            assert_eq!(check_passphrase(good), Ok(()), "{good}");
+        }
+    }
+
+    /// `protect` leaves the text alone if the system has no keyring, as on the test server.
+    #[test]
+    fn the_system_protects_api_keys_without_a_passphrase() {
+        let tmp = TempDb::new("system");
+        let mut s = filled(&tmp);
+        assert!(s.has_plain_keys().unwrap());
+        s.protect_keys().unwrap();
+        let stored = |s: &Store| s.db.list_providers().unwrap()[0].api_key_enc.clone();
+        let protected = keychain::is_protected(&stored(&s));
+        assert_eq!(protected, cfg!(windows));
+        assert_eq!((s.has_plain_keys(), s.reads_keyring()), (Ok(!protected), Ok(protected)));
+        assert_eq!(s.key_protection(&stored(&s)), if protected { "system" } else { "plain" });
+        assert_eq!(keychain::is_protected(&s.enc_key("sk-new").unwrap()), protected);
+        assert_eq!((s.enc_key(""), s.key_protection("")), (Ok(String::new()), "none"));
+        assert_readable(&s);
+
+        s.setup("maple canyon orbit").unwrap();
+        assert_all_encrypted(&s);
+        assert_eq!(s.key_protection(&stored(&s)), "passphrase");
+        assert_eq!((s.has_plain_keys(), s.reads_keyring()), (Ok(false), Ok(false)));
+        assert_readable(&s);
+        s.disable("maple canyon orbit").unwrap();
+        assert_eq!(keychain::is_protected(&stored(&s)), protected);
+        assert_readable(&s);
+        drop(s);
+        let bytes = std::fs::read(tmp.path()).unwrap();
+        assert_eq!(bytes.windows(6).any(|w| w == b"sk-key"), !protected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_key_from_another_computer_is_an_error() {
+        let tmp = TempDb::new("foreign");
+        let mut s = filled(&tmp);
+        let foreign = "dpapi:01000000d08c9ddf0115d1118c7a00c04fc297eb";
+        s.db.update_provider(1, "p", "http://x", foreign, "openai").unwrap();
+        let read = |s: &Store| s.dec_key(&s.db.list_providers().unwrap()[0].api_key_enc);
+        assert!(read(&s).unwrap_err().contains("Enter it again"));
+        s.setup("maple canyon orbit").unwrap();
+        assert!(read(&s).unwrap_err().contains("Enter it again"), "it must not be used as if it were the key");
+        assert!(crypto::looks_encrypted(&s.db.list_messages(1).unwrap()[0].content_enc));
     }
 
     #[test]
@@ -237,7 +390,7 @@ mod tests {
         let salt = crypto::new_salt();
         let raw = crypto::derive_key("pass", &salt);
         let keys = VaultKeys::derive("pass", &salt);
-        s.db.rekey(None, Some((&keys.crypto, &salt, &raw))).unwrap();
+        s.db.rekey(None, Some((&keys.crypto, &salt, raw.as_slice()))).unwrap();
         drop(s);
 
         let mut s = Store::new(tmp.open()).unwrap();
@@ -249,7 +402,7 @@ mod tests {
         drop(s);
 
         let bytes = std::fs::read(tmp.path()).unwrap();
-        assert!(!bytes.windows(raw.len()).any(|w| w == raw), "old key material left in the file");
+        assert!(!bytes.windows(raw.len()).any(|w| w == raw.as_slice()), "old key material left in the file");
         let mut s = Store::new(tmp.open()).unwrap();
         assert_eq!(s.unlock("pass"), Ok(None));
         assert_readable(&s);
@@ -262,7 +415,7 @@ mod tests {
         for i in 0..300 {
             s.db.add_message(1, "user", &format!("TOPSECRET-{i} {}", "x".repeat(200))).unwrap();
         }
-        s.setup("passphrase").unwrap();
+        s.setup("maple canyon orbit").unwrap();
         drop(s);
         let bytes = std::fs::read(tmp.path()).unwrap();
         assert!(!bytes.windows(9).any(|w| w == b"TOPSECRET"));

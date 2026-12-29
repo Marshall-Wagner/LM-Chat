@@ -7,6 +7,7 @@ mod db;
 mod folder_tools;
 mod images;
 mod inspect;
+mod keychain;
 mod links;
 mod prices;
 mod providers;
@@ -25,40 +26,91 @@ use runs::Runs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::{Emitter, Manager, State};
+use zeroize::Zeroizing;
 
 type AppState = Mutex<vault::Store>;
 
 // Providers
 
-#[tauri::command]
-fn list_providers(state: State<AppState>) -> Result<Vec<db::ProviderRow>, String> {
-    state.lock().unwrap().db.list_providers()
+/// What the window gets to know about a provider. The API key is not part of it.
+#[derive(serde::Serialize)]
+struct ProviderInfo {
+    id: i64,
+    name: String,
+    base_url: String,
+    kind: String,
+    /// See `Store::key_protection`.
+    key: &'static str,
+    /// Others could read along on the way to this server.
+    exposed: bool,
 }
 
 #[tauri::command]
-fn add_provider(
-    state: State<AppState>,
+fn list_providers(state: State<AppState>) -> Result<Vec<ProviderInfo>, String> {
+    let store = state.lock().unwrap();
+    let info = |p: db::ProviderRow| ProviderInfo {
+        key: store.key_protection(&p.api_key_enc),
+        exposed: providers::is_exposed(&p.base_url),
+        id: p.id,
+        name: p.name,
+        base_url: p.base_url,
+        kind: p.kind,
+    };
+    Ok(store.db.list_providers()?.into_iter().map(info).collect())
+}
+
+#[tauri::command]
+fn is_exposed(base_url: String) -> bool {
+    providers::is_exposed(&base_url)
+}
+
+/// On Linux the system may ask the user to unlock the keyring. Call this before locking the
+/// store to work with API keys, or everything else has to wait for the answer as well.
+async fn open_keyring(needed: bool) {
+    if needed {
+        let _ = tauri::async_runtime::spawn_blocking(keychain::open).await;
+    }
+}
+
+/// For reading saved API keys.
+async fn open_keyring_to_read(state: &AppState) -> Result<(), String> {
+    let needed = state.lock().unwrap().reads_keyring()?;
+    open_keyring(needed).await;
+    Ok(())
+}
+
+/// For saving an API key. With a passphrase the keyring is not used.
+async fn open_keyring_to_save(state: &AppState, api_key: &str) {
+    let needed = !api_key.is_empty() && !state.lock().unwrap().status().enabled;
+    open_keyring(needed).await;
+}
+
+#[tauri::command]
+async fn add_provider(
+    state: State<'_, AppState>,
     name: String,
     base_url: String,
     api_key: String,
     kind: String,
 ) -> Result<i64, String> {
+    open_keyring_to_save(&state, &api_key).await;
     let store = state.lock().unwrap();
-    let enc_val = store.enc(&api_key)?;
+    let enc_val = store.enc_key(&api_key)?;
     store.db.add_provider(&name, &base_url, &enc_val, &kind)
 }
 
 #[tauri::command]
-fn update_provider(
-    state: State<AppState>,
+async fn update_provider(
+    state: State<'_, AppState>,
     id: i64,
     name: String,
     base_url: String,
     api_key: String,
     kind: String,
 ) -> Result<(), String> {
+    open_keyring_to_save(&state, &api_key).await;
     let store = state.lock().unwrap();
-    let enc_val = store.enc(&api_key)?;
+    let enc_val = store.enc_key(&api_key)?;
     // The form doesn't show the saved key. Left blank, it stays as it is.
     let existing = store.db.list_providers()?;
     let final_val = if enc_val.is_empty() {
@@ -80,14 +132,15 @@ fn delete_provider(state: State<AppState>, id: i64) -> Result<(), String> {
 
 /// The API key of a provider, to test it and list its models. Empty if there is none.
 #[tauri::command]
-fn provider_api_key(state: State<AppState>, id: i64) -> Result<String, String> {
+async fn provider_api_key(state: State<'_, AppState>, id: i64) -> Result<String, String> {
+    open_keyring_to_read(&state).await?;
     let store = state.lock().unwrap();
     let providers = store.db.list_providers()?;
     let p = providers
         .iter()
         .find(|p| p.id == id)
         .ok_or_else(|| "provider not found".to_string())?;
-    store.dec(&p.api_key_enc)
+    store.dec_key(&p.api_key_enc)
 }
 
 #[tauri::command]
@@ -458,23 +511,72 @@ fn vault_status(state: State<AppState>) -> vault::VaultStatus {
 }
 
 #[tauri::command]
-fn vault_setup(state: State<AppState>, passphrase: String) -> Result<(), String> {
+async fn vault_setup(state: State<'_, AppState>, passphrase: String) -> Result<(), String> {
+    let passphrase = Zeroizing::new(passphrase);
+    open_keyring_to_read(&state).await?;
     state.lock().unwrap().setup(&passphrase)
 }
 
 /// Returns a notice to show the user, if there is one.
 #[tauri::command]
 fn vault_unlock(state: State<AppState>, passphrase: String) -> Result<Option<String>, String> {
-    state.lock().unwrap().unlock(&passphrase)
+    state.lock().unwrap().unlock(&Zeroizing::new(passphrase))
+}
+
+/// Where unsent text waits, encrypted, while the vault is locked.
+const UNSENT: &str = "unsent";
+
+/// Lock the vault and keep `unsent`, the text that was typed but not sent. Replies are
+/// stopped, except without `force`: then nothing happens while one is being written.
+/// Returns whether the vault is locked now.
+#[tauri::command]
+async fn vault_lock(state: State<'_, AppState>, runs: State<'_, Runs>, unsent: String, force: bool) -> Result<bool, String> {
+    let status = state.lock().unwrap().status();
+    if !status.enabled {
+        return Err("encryption is not enabled".into());
+    }
+    if !status.unlocked {
+        return Ok(true);
+    }
+    if !force && runs.is_writing() {
+        return Ok(false);
+    }
+    runs.stop_all();
+    // Wait until the parts that are there have been saved, which needs the key.
+    for _ in 0..100 {
+        if runs.is_idle() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let mut store = state.lock().unwrap();
+    let kept = store.enc(&unsent).and_then(|value| store.db.set_setting(UNSENT, &value));
+    store.lock();
+    kept.map(|()| true)
+}
+
+/// The unsent text from before the vault was locked, once.
+#[tauri::command]
+fn take_unsent(state: State<AppState>) -> Result<String, String> {
+    let store = state.lock().unwrap();
+    let unsent = store.dec(&store.db.get_setting(UNSENT)?.unwrap_or_default())?;
+    if !unsent.is_empty() {
+        store.db.set_setting(UNSENT, "")?;
+    }
+    Ok(unsent)
 }
 
 #[tauri::command]
 fn vault_change(state: State<AppState>, old_passphrase: String, new_passphrase: String) -> Result<(), String> {
-    state.lock().unwrap().change(&old_passphrase, &new_passphrase)
+    let (old, new) = (Zeroizing::new(old_passphrase), Zeroizing::new(new_passphrase));
+    state.lock().unwrap().change(&old, &new)
 }
 
 #[tauri::command]
-fn vault_disable(state: State<AppState>, passphrase: String) -> Result<(), String> {
+async fn vault_disable(state: State<'_, AppState>, passphrase: String) -> Result<(), String> {
+    let passphrase = Zeroizing::new(passphrase);
+    // From now on the system protects the API keys.
+    open_keyring(true).await;
     state.lock().unwrap().disable(&passphrase)
 }
 
@@ -559,7 +661,7 @@ fn providers_to_try(state: &AppState, selected: i64, model: &str) -> Result<Vec<
     let chain: Vec<_> = provider_chain(db.list_providers()?, selected, fallback_order.as_deref())
         .into_iter()
         .map(|row| Candidate {
-            api_key: store.dec(&row.api_key_enc),
+            api_key: store.dec_key(&row.api_key_enc),
             price: prices::price_of(db, &row, model).map(|(price, _)| price),
             row,
         })
@@ -597,6 +699,7 @@ async fn chat_send(
     let user_message = req.user_message()?;
     let conv_id = req.conversation_id;
 
+    open_keyring_to_read(&state).await?;
     let chain = providers_to_try(&state, req.provider_id, &req.model)?;
     let (_running, stopper) = runs.begin(conv_id)?;
     {
@@ -637,7 +740,7 @@ async fn try_providers(
         let api_key = match api_key {
             Ok(key) => key,
             Err(e) => {
-                failures.push((p.name, format!("could not read the saved API key: {e}")));
+                failures.push((p.name, e));
                 continue;
             }
         };
@@ -713,7 +816,7 @@ fn agent_fallback(store: &vault::Store, req: &ChatRequest) -> Result<Option<agen
     let own_context = store.db.get_setting(&format!("ctx_override:{}", f.model))?.and_then(|n| n.parse().ok()).filter(|n| *n > 0);
     let context = own_context.or(f.context_length).or(listed.and_then(|l| l.context));
     Ok(Some(agent::Model {
-        api_key: store.dec(&provider.api_key_enc)?,
+        api_key: store.dec_key(&provider.api_key_enc)?,
         price: prices::price_of(&store.db, &provider, &f.model).map(|(price, _)| price),
         see_images: f.vision.or(listed.map(|l| l.vision)).unwrap_or(false),
         context_size: context::detect_context_size(&f.model, context),
@@ -734,12 +837,13 @@ async fn agent_send(
 ) -> Result<(), String> {
     let user_message = req.user_message()?;
     let conv_id = req.conversation_id;
+    open_keyring_to_read(&state).await?;
     let (_running, stopper) = runs.begin(conv_id)?;
     let (model, fallback, image, folder, auto_approve) = {
         let store = state.lock().unwrap();
         let provider = find_provider(&store, req.provider_id)?;
         let model = agent::Model {
-            api_key: store.dec(&provider.api_key_enc)?,
+            api_key: store.dec_key(&provider.api_key_enc)?,
             price: prices::price_of(&store.db, &provider, &req.model).map(|(price, _)| price),
             see_images: req.see_images,
             context_size: req.context_size,
@@ -893,6 +997,7 @@ async fn translate(
     runs: State<'_, Runs>,
     req: TranslateRequest,
 ) -> Result<Translated, String> {
+    open_keyring_to_read(&state).await?;
     let chain = providers_to_try(&state, req.provider_id, &req.model)?;
     let (_running, stopper) = runs.begin(TRANSLATION)?;
     let chat = ChatRequest {
@@ -1004,6 +1109,19 @@ fn trim_messages(messages: Vec<String>, budget_tokens: usize, reserve_for_reply:
     context::trim_to_budget(&messages, budget_tokens, reserve_for_reply)
 }
 
+/// Earlier versions saved API keys as plain text while encryption was off.
+async fn protect_saved_keys(app: tauri::AppHandle) {
+    let work = async {
+        let needed = app.state::<AppState>().lock().unwrap().has_plain_keys()?;
+        open_keyring(needed).await;
+        let app = app.clone();
+        in_background(move || app.state::<AppState>().lock().unwrap().protect_keys()).await
+    };
+    if let Err(e) = work.await {
+        eprintln!("saved API keys could not be protected: {e}");
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
@@ -1018,6 +1136,7 @@ pub fn run() {
 
             app.manage(Mutex::new(vault::Store::new(database)?));
             app.manage(Runs::default());
+            tauri::async_runtime::spawn(protect_saved_keys(app.handle().clone()));
 
             if let Some(window) = app.get_webview_window("main") {
                 recovery::watch(&window)?;
@@ -1030,6 +1149,7 @@ pub fn run() {
             update_provider,
             delete_provider,
             provider_api_key,
+            is_exposed,
             test_connection,
             fetch_models,
             price_list_info,
@@ -1050,6 +1170,8 @@ pub fn run() {
             vault_status,
             vault_setup,
             vault_unlock,
+            vault_lock,
+            take_unsent,
             vault_change,
             vault_disable,
             chat_send,

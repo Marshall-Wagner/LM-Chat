@@ -462,7 +462,7 @@ mod tests {
         .unwrap();
         let tmp = TempDb::new("cherry");
         let mut store = Store::new(tmp.open()).unwrap();
-        store.setup("passphrase").unwrap();
+        store.setup("maple canyon orbit").unwrap();
         store.db.add_translation("", "English", "own", "own").unwrap();
         let import = |store: &mut Store| {
             let cherry = folder.open();

@@ -19,11 +19,12 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-aes-gcm = "0.11.1"
-argon2 = "0.5"
+aes-gcm = { version = "0.11.1", features = ["zeroize"] }
+argon2 = { version = "0.5", features = ["zeroize"] }
 hkdf = "0.12"
 sha2 = "0.10"
 subtle = "2"
+zeroize = "1"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 image = "0.25.10"
 ab_glyph = "0.2"
@@ -37,13 +38,14 @@ base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["default-tls"] }
 rfd = { version = "0.15", default-features = false }
 webview2-com = "0.39"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Com", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 # rustls instead of OpenSSL, so that the program doesn't depend on the version a distribution has
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+secret-service = { version = "5.2", features = ["rt-tokio-crypto-rust"] }
 webkit2gtk = "3"
 
 [profile.dev]
