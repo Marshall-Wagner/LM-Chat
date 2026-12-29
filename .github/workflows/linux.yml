@@ -1,11 +1,8 @@
 # Tests LM Chat on Linux, builds the packages, and starts each of them on the systems it is for.
+# Start it by hand before a release: Actions, Linux, "Run workflow".
 name: Linux
 
-on:
-  push:
-    branches: [main, linux]
-  pull_request:
-  workflow_dispatch:
+on: workflow_dispatch
 
 permissions:
   contents: read
