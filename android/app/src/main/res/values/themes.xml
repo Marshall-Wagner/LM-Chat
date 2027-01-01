@@ -1,0 +1,6 @@
+<resources>
+    <!-- Only for the moment before the first screen is drawn. Its colors are in Theme.kt. -->
+    <style name="Theme.LmChat" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/background</item>
+    </style>
+</resources>

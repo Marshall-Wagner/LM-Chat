@@ -2,7 +2,7 @@
 
 A Windows desktop app for chatting with language models, translating, and letting agents work on your files and screenshots. It connects to local servers such as LM Studio and Ollama, and to online ones such as OpenAI, Z.ai, DeepSeek and OpenRouter.
 
-The backend is written in Rust with [Tauri 2](https://tauri.app), the interface in React and TypeScript.
+The backend is written in Rust with [Tauri 2](https://tauri.app), the interface in React and TypeScript. There is also an [Android app](#on-android), written in Kotlin and Java.
 
 ![A chat with a formatted reply that has a table, a code block and a link](docs/screenshots/chat.png)
 
@@ -12,7 +12,7 @@ Cherry Studio doesn't encrypt chats on disk, and I wanted a similar app that doe
 
 So LM Chat can encrypt your messages with a passphrase, agents ask before each step unless you allow the safe ones, and the app checks how much context the loaded model really has.
 
-This is an early version (0.1.0), made for and tested on Windows 11. A Linux version is in the works and has hardly been tested yet. No outside expert has reviewed the encryption or the safety checks yet. The screenshots show the real app with made-up chats.
+This is an early version (0.1.0), made for and tested on Windows 11. A Linux version is in the works and has hardly been tested yet. The Android app is new as well and has only been tried on one phone and on a virtual phone with Android 16 so far. No outside expert has reviewed the encryption or the safety checks yet. The screenshots show the real app with made-up chats.
 
 [What it does](#what-it-does) | [How it is built](#how-it-is-built) | [Getting started](#getting-started) | [Details](#details) | [Known limits](#known-limits)
 
@@ -41,6 +41,12 @@ Paste a screenshot and say what to change. The model picks the tools, such as cr
 A separate screen translates between two languages and keeps a history.
 
 ![The translation screen with the history open on the right](docs/screenshots/translate.png)
+
+### On Android
+
+The Android app chats and translates with the same servers. It has assistants, pictures, a history and optional encryption, but no agents.
+
+![The list of chats, a reply with code and a table, and a translation, on a phone](docs/screenshots/android.png)
 
 ### Other things it can do
 
@@ -81,7 +87,17 @@ Small models like to repeat themselves. If the same step gives the same result t
 
 Replies can contain anything, so [markdown.ts](src/lib/markdown.ts) turns them into React elements and never into HTML. And because overlay programs can crash the web view, [recovery.rs](src-tauri/src/recovery.rs) brings the window back when that happens.
 
+### The Android app
+
+It is an app of its own in the [android](android) folder. The parts that don't depend on Android are in Java: [encryption](android/app/src/main/java/com/lmchat/mobile/crypto), [server addresses and streamed replies](android/app/src/main/java/com/lmchat/mobile/net), and [context sizes](android/app/src/main/java/com/lmchat/mobile/chat/ContextWindow.java). Kotlin takes care of the database, the network and, with Jetpack Compose, the [screens](android/app/src/main/kotlin/com/lmchat/mobile/ui).
+
+Encryption works as on the desktop, and a [test](android/app/src/test/java/com/lmchat/mobile/crypto/CryptoTest.java) makes sure that the Java code gets the same results as the Rust code. Chat titles, names of assistants, and the names and addresses of servers are encrypted as well. API keys are always encrypted. Without a passphrase, the key for that is in the Android Keystore.
+
+Android soon cuts off apps that aren't on the screen. While you wait for a reply, [ReplyService.java](android/app/src/main/java/com/lmchat/mobile/ReplyService.java) keeps the app running.
+
 ## Getting started
+
+### Desktop
 
 You need:
 
@@ -112,7 +128,31 @@ To build the installer, or on Linux the .deb, .rpm and AppImage packages, which 
 npm run tauri build
 ```
 
+### Android
+
+Open the `android` folder in Android Studio and run it. Or, with a JDK (17 or newer) and the Android SDK:
+
+```bash
+cd android
+./gradlew assembleDebug
+```
+
+The app ends up in `android/app/build/outputs/apk/debug/` and needs Android 9 or newer.
+
+To use LM Studio on your computer, turn on "Serve on Local Network" in the settings of its server. In the app, enter the address of the computer, for example `http://192.168.1.20:1234`. `localhost` would be the phone itself.
+
+There are two sets of tests. The second one needs a phone or an emulator and deletes the data of the debug version on it:
+
+```bash
+./gradlew testDebugUnitTest
+./gradlew connectedDebugAndroidTest
+```
+
+For a signed release, put `storeFile`, `storePassword`, `keyAlias` and `keyPassword` into `android/keystore.properties`, which Git ignores, and run `./gradlew assembleRelease`.
+
 ## Details
+
+This part is about the desktop app.
 
 ### Safe steps
 
@@ -175,6 +215,7 @@ LM Chat has no account and no usage tracking. It connects to the servers you add
 ## Known limits
 
 - The Linux version is new and little tested
+- The Android app has no agents, no fallback and no cost estimates, and can't take over chats from the desktop app
 - File changes made by an agent can't be undone in the app, so use it in a folder with version control
 - A command you allow can reach files outside the folder. Read it before you allow it
 - Long chats lose their oldest messages. There is no summary of them

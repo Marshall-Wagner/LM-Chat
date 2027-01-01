@@ -1,0 +1,12 @@
+.gradle
+.kotlin
+.idea
+build
+local.properties
+# Android Studio puts signed apps here
+/app/release/
+/app/debug/
+# The key that releases are signed with, and where to find it
+keystore.properties
+*.jks
+*.keystore
