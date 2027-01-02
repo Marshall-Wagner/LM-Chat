@@ -20,9 +20,13 @@ import {
   deleteConversation,
   getSetting,
   listConversations,
+  listMessages,
   listPersonas,
   listProviders,
   listTools,
+  onBackup,
+  onSynced,
+  onTray,
   patchConversation,
   setPlanModel,
   setSetting,
@@ -30,6 +34,7 @@ import {
   vaultStatus,
 } from './lib/api';
 import { keepDraft, unpackDrafts } from './lib/drafts';
+import { listCounts } from './lib/counts';
 import { DEFAULT_LOCK_AFTER, LOCK_AFTER, lockApp, takePlace, useIdleLock } from './lib/lock';
 import { AGENTS, ASSISTANTS, toPersona } from './lib/presets';
 import { useRuns } from './lib/runs';
@@ -85,6 +90,11 @@ export default function App() {
   const [renaming, setRenaming] = useState<{ id: number; title: string } | null>(null);
   /** What Cherry Studio has, while the user is asked whether to import it. */
   const [cherry, setCherry] = useState<CherryFound | null>(null);
+  /** What was picked in the system tray menu. It waits here while LM Chat is locked. */
+  const [picked, setPicked] = useState<'chat' | 'translate' | null>(null);
+  /** The box to put the cursor in after that */
+  const [typeIn, setTypeIn] = useState<'chat' | 'translate' | null>(null);
+  const onTypeIn = useCallback(() => setTypeIn(null), []);
   /** Goes up after an import, so that lists are read again. */
   const [imports, setImports] = useState(0);
   // null until we know whether a passphrase is needed
@@ -97,7 +107,7 @@ export default function App() {
     (kind: 'info' | 'ok' | 'warn' | 'err', text: string) => push(kind, text),
     [push]
   );
-  const { runs, messages, load: loadMessages, start, answer } = useRuns(onToast);
+  const { runs, messages, load: loadMessages, refresh: refreshMessages, start, answer } = useRuns(onToast);
 
   const load = useCallback(
     async <T,>(list: () => Promise<T>, set: (rows: T) => void) => {
@@ -158,7 +168,75 @@ export default function App() {
   const imported = useCallback(() => {
     setImports((n) => n + 1);
     refreshConversations();
-  }, [refreshConversations]);
+    refreshPersonas();
+    refreshProviders();
+  }, [refreshConversations, refreshPersonas, refreshProviders]);
+
+  useEffect(() => {
+    const listeners = [
+      onSynced(({ device, counts }) => {
+        const news = listCounts(counts);
+        if (!news) return;
+        imported();
+        onToast('ok', `Synced with ${device}: ${news}.`);
+      }),
+      onBackup(({ problem }) => problem && onToast('warn', `The automatic backup failed. ${problem}`)),
+      onTray(setPicked),
+    ];
+    return () => listeners.forEach((l) => l.then((unlisten) => unlisten()));
+  }, [imported, onToast]);
+
+  // The open chat can have new messages. While a reply is being written it is read again after that.
+  const openId = open[view === 'agent' ? 'agent' : 'chat'];
+  useEffect(() => {
+    if (imports > 0 && openId !== null && !runs[openId]) refreshMessages(openId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [imports]);
+
+  const show = useCallback((id: View) => {
+    setView(id);
+    setPriceFor(null);
+    if (id === 'translate') setTranslatorUsed(true);
+  }, []);
+
+  const create = useCallback(
+    async (mode: Mode) => {
+      const newest = (await listConversations()).find((c) => c.kind === mode);
+      const id = await addConversation(TEXT[mode].title, (mode === 'agent' ? AGENTS : ASSISTANTS)[0].systemPrompt, mode);
+      // Go on with the model that was used last. Agents can have two.
+      if (newest) {
+        const { provider_id: providerId, model, plan_provider_id: planProvider, plan_model: planModel } = newest;
+        await patchConversation(id, { providerId, model });
+        if (planProvider != null && planModel) await setPlanModel(id, planProvider, planModel);
+      }
+      return id;
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (locked !== false || !picked) return;
+    setPicked(null);
+    if (picked === 'translate') {
+      show('translate');
+      setTypeIn('translate');
+      return;
+    }
+    (async () => {
+      try {
+        // Use the newest chat if nothing was asked in it yet.
+        const newest = (await listConversations()).find((c) => c.kind === 'chat');
+        const isUnused = newest?.title === TEXT.chat.title && (await listMessages(newest.id)).length === 0;
+        const id = isUnused ? newest.id : await create('chat');
+        await refreshConversations();
+        setOpen((o) => ({ ...o, chat: id }));
+        show('chat');
+        setTypeIn('chat');
+      } catch (e) {
+        onToast('err', String(e));
+      }
+    })();
+  }, [locked, picked, show, create, refreshConversations, onToast]);
 
   if (locked === null) return <ToastStack toasts={toasts} onDismiss={dismiss} />;
   if (locked) {
@@ -180,21 +258,9 @@ export default function App() {
   const active = listed.find((c) => c.id === open[mode]) ?? null;
   const select = (id: number | null) => setOpen((o) => ({ ...o, [mode]: id }));
 
-  const show = (id: View) => {
-    setView(id);
-    setPriceFor(null);
-    if (id === 'translate') setTranslatorUsed(true);
-  };
-
-  const create = async () => {
+  const createHere = async () => {
     try {
-      const id = await addConversation(text.title, builtIn[0].systemPrompt, mode);
-      // Agents can use two models, so take over those of the newest task.
-      const { provider_id: providerId, model, plan_provider_id: planProvider, plan_model: planModel } = listed[0] ?? {};
-      if (mode === 'agent' && listed[0]) {
-        await patchConversation(id, { providerId, model });
-        if (planProvider != null && planModel) await setPlanModel(id, planProvider, planModel);
-      }
+      const id = await create(mode);
       await refreshConversations();
       select(id);
     } catch (e) {
@@ -257,7 +323,7 @@ export default function App() {
         <aside className="sidebar">
           <div className="sidebar-header">
             <span>{text.heading}</span>
-            <button className="small primary" onClick={create}>+ New</button>
+            <button className="small primary" onClick={createHere}>+ New</button>
           </div>
           <div className="conv-list">
             {listed.length === 0 && <div style={{ color: 'var(--muted)', padding: 12, fontSize: 13 }}>{text.none}</div>}
@@ -318,7 +384,7 @@ export default function App() {
 
       {translatorUsed && (
         <ErrorBoundary name="Translate">
-          <TranslateView hidden={view !== 'translate'} imports={imports} providers={providers} onToast={onToast} />
+          <TranslateView hidden={view !== 'translate'} typeNow={typeIn === 'translate'} onTyping={onTypeIn} imports={imports} providers={providers} onToast={onToast} />
         </ErrorBoundary>
       )}
 
@@ -345,6 +411,8 @@ export default function App() {
                 conversation={active}
                 messages={messages}
                 run={runs[active.id]}
+                typeNow={typeIn === mode}
+                onTyping={onTypeIn}
                 onLoad={loadMessages}
                 onStart={start}
                 onAnswer={answer}

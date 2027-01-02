@@ -1,9 +1,11 @@
 mod agent;
 mod agent_tools;
+mod backup;
 mod cherry;
 mod context;
 mod crypto;
 mod db;
+mod exchange;
 mod folder_tools;
 mod images;
 mod inspect;
@@ -15,8 +17,14 @@ mod recovery;
 mod repeats;
 mod responses;
 mod runs;
+mod sealed;
 mod spelling;
+mod sync;
 mod terminal;
+#[cfg(windows)]
+mod title_bar;
+#[cfg(windows)]
+mod tray;
 mod vault;
 
 use folder_tools::{Answer, Approval, Folder};
@@ -251,7 +259,9 @@ fn patch_conversation(
     persona: Option<String>,
 ) -> Result<(), String> {
     let store = state.lock().unwrap();
-    let sp_enc = system_prompt.as_deref().map(|s| store.enc(s)).transpose()?;
+    // The window sends all settings of a chat at once. Encrypted again, the same text looks changed.
+    let before = store.db.list_conversations()?.into_iter().find(|c| c.id == id).map(|c| store.dec(&c.system_prompt)).transpose()?;
+    let sp_enc = system_prompt.filter(|s| before.as_ref() != Some(s)).map(|s| store.enc(&s)).transpose()?;
     store.db.patch_conversation(
         id,
         title.as_deref(),
@@ -642,6 +652,7 @@ fn provider_chain(
 }
 
 /// A provider to send a chat to.
+#[derive(Clone)]
 struct Candidate {
     row: db::ProviderRow,
     api_key: Result<String, String>,
@@ -967,6 +978,8 @@ struct TranslateRequest {
     from: String,
     to: String,
     text: String,
+    #[serde(rename = "contextSize")]
+    context_size: usize,
 }
 
 #[derive(serde::Serialize)]
@@ -974,8 +987,57 @@ struct Translated {
     text: String,
     tokens_per_sec: Option<f64>,
     cost: Option<f64>,
-    /// The new history entry. None if the user stopped it.
+    /// The new history entry. None if the translation is not complete.
     saved: Option<db::TranslationRow>,
+    /// Why only the beginning of a long text is there
+    problem: Option<String>,
+}
+
+/// Long texts are translated in parts of this many tokens, because a model can only read and
+/// write so much at once, and small ones begin to skip sentences long before that.
+const TRANSLATION_PART: usize = 2500;
+
+/// What is done of a translation. Kept outside of `translate_parts`, so nothing is lost when the user stops it.
+#[derive(Default)]
+struct Translating {
+    done: String,
+    /// The part that is being written
+    draft: Draft,
+    cost: Option<f64>,
+    tokens: i64,
+    seconds: f64,
+}
+
+impl Translating {
+    fn add_cost(&mut self) {
+        let cost = std::mem::take(&mut self.draft).cost();
+        self.cost = cost.map_or(self.cost, |c| Some(c + self.cost.unwrap_or(0.0)));
+    }
+}
+
+async fn translate_parts(app: &tauri::AppHandle, mut chat: ChatRequest, chain: Vec<Candidate>, parts: &[&str], so_far: &mut Translating) -> Result<(), String> {
+    for (i, part) in parts.iter().enumerate() {
+        if parts.len() > 1 {
+            let _ = app.emit("translation-part", serde_json::json!({ "part": i + 1, "parts": parts.len(), "done": so_far.done }));
+        }
+        chat.messages = vec![("user".into(), part.trim().into())];
+        let stats = try_providers(app, &chat, chain.clone(), &mut so_far.draft).await?;
+        let text = without_thinking(&so_far.draft.text);
+        if text.is_empty() {
+            return Err("The model did not return a translation.".into());
+        }
+        so_far.done.push_str(text);
+        if i + 1 < parts.len() {
+            // The space between the parts, which models leave out
+            so_far.done.push_str(&part[part.trim_end().len()..]);
+        }
+        if let (Some(tokens), Some(speed)) = (stats.tokens, stats.tokens_per_sec.filter(|s| *s > 0.0)) {
+            so_far.tokens += tokens;
+            so_far.seconds += tokens as f64 / speed;
+        }
+        so_far.add_cost();
+    }
+    Ok(())
 }
 
 fn translation_prompt(prompt: &str, from: &str, to: &str) -> String {
@@ -1005,33 +1067,38 @@ async fn translate(
     open_keyring_to_read(&state).await?;
     let chain = providers_to_try(&state, req.provider_id, &req.model)?;
     let (_running, stopper) = runs.begin(TRANSLATION)?;
+    // The model has to read a part and write one that can be longer.
+    let size = if req.context_size > 0 { TRANSLATION_PART.min((req.context_size / 4).max(200)) } else { TRANSLATION_PART };
+    let parts = context::split_text(&req.text, size);
     let chat = ChatRequest {
         provider_id: req.provider_id,
         model: req.model,
         conversation_id: TRANSLATION,
         system_prompt: translation_prompt(&req.prompt, &req.from, &req.to),
         temperature: 0.3,
-        messages: vec![("user".into(), req.text.clone())],
+        messages: Vec::new(),
         see_images: false,
         tools: Vec::new(),
         context_size: 0,
         stage: agent::Stage::Act,
         typed: None,
     };
-    let mut draft = Draft::default();
-    let result = Abortable::new(try_providers(&app, &chat, chain, &mut draft), stopper).await;
-    let text = without_thinking(&draft.text).to_string();
-    let cost = draft.cost();
-    if !matches!(result, Ok(Err(_))) {
-        state.lock().unwrap().db.add_spending(cost.unwrap_or(0.0))?;
+    let mut so_far = Translating::default();
+    let result = Abortable::new(translate_parts(&app, chat, chain, &parts, &mut so_far), stopper).await;
+    if result.is_err() {
+        // The user stopped it. What was written of the current part is shown as well.
+        so_far.done.push_str(without_thinking(&so_far.draft.text));
+        so_far.add_cost();
     }
-    let Ok(stats) = result else { return Ok(Translated { text, tokens_per_sec: None, cost, saved: None }) };
-    let stats = stats?;
-    if text.is_empty() {
-        return Err("The model did not return a translation.".into());
-    }
-
+    let Translating { done: text, cost, tokens, seconds, .. } = so_far;
     let store = state.lock().unwrap();
+    store.db.add_spending(cost.unwrap_or(0.0))?;
+    let tokens_per_sec = (seconds > 0.0).then(|| tokens as f64 / seconds);
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) if text.is_empty() => return Err(e),
+        other => return Ok(Translated { text, tokens_per_sec: None, cost, saved: None, problem: other.ok().and_then(Result::err) }),
+    }
     let (id, created_at) = store.db.add_translation(&req.from, &req.to, &store.enc(&req.text)?, &store.enc(&text)?)?;
     let saved = db::TranslationRow {
         id,
@@ -1041,7 +1108,7 @@ async fn translate(
         result: text.clone(),
         created_at,
     };
-    Ok(Translated { text, tokens_per_sec: stats.tokens_per_sec, cost, saved: Some(saved) })
+    Ok(Translated { text, tokens_per_sec, cost, saved: Some(saved), problem: None })
 }
 
 #[tauri::command]
@@ -1128,7 +1195,15 @@ async fn protect_saved_keys(app: tauri::AppHandle) {
 }
 
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Starting LM Chat again opens the window of the one that is in the system tray.
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| tray::open(app))).on_window_event(|window, event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            tray::on_close(window, api);
+        }
+    });
+    builder
         .setup(|app| {
             let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
             std::fs::create_dir_all(&app_dir).map_err(|e| e.to_string())?;
@@ -1141,10 +1216,19 @@ pub fn run() {
 
             app.manage(Mutex::new(vault::Store::new(database)?));
             app.manage(Runs::default());
+            app.manage(sync::Syncing::default());
             tauri::async_runtime::spawn(protect_saved_keys(app.handle().clone()));
+            tauri::async_runtime::spawn(backup::watch(app.handle().clone()));
+            tauri::async_runtime::spawn(sync::resume(app.handle().clone()));
 
             if let Some(window) = app.get_webview_window("main") {
                 recovery::watch(&window)?;
+                #[cfg(windows)]
+                let _ = title_bar::paint(&window);
+            }
+            #[cfg(windows)]
+            if let Err(e) = tray::start(app.handle()) {
+                eprintln!("no icon in the system tray: {e}");
             }
             Ok(())
         })
@@ -1202,6 +1286,26 @@ pub fn run() {
             detect_context_size,
             set_context_override,
             trim_messages,
+            backup::backup_status,
+            backup::backup_new_code,
+            backup::backup_save_code,
+            backup::backup_code,
+            backup::backup_choose_folder,
+            backup::backup_set_auto,
+            backup::backup_now,
+            backup::backup_export,
+            backup::backup_choose_file,
+            backup::backup_look,
+            backup::backup_import,
+            sync::sync_status,
+            sync::sync_set_on,
+            sync::sync_pair,
+            sync::sync_stop_pairing,
+            sync::sync_forget,
+            #[cfg(windows)]
+            title_bar::title_bar_set,
+            #[cfg(windows)]
+            tray::tray_set_on,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

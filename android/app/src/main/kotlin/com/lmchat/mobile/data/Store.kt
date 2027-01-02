@@ -2,6 +2,7 @@ package com.lmchat.mobile.data
 
 import android.content.ContentValues
 import android.content.Context
+import android.database.Cursor
 import android.database.SQLException
 import android.database.sqlite.SQLiteDatabase
 import com.lmchat.mobile.crypto.DeviceKey
@@ -30,7 +31,7 @@ enum class Vault {
 }
 
 /** Something the user should be told, in words they understand. */
-class Problem(message: String) : Exception(message)
+open class Problem(message: String) : Exception(message)
 
 /**
  * Everything that is saved. With a passphrase, it is encrypted on the way in and decrypted on the
@@ -49,7 +50,7 @@ class Store(context: Context, name: String? = "lmchat.db") {
     /** Goes up whenever something was saved or deleted. */
     val changes: StateFlow<Int> = changeCount
 
-    private suspend fun <T> read(work: (SQLiteDatabase) -> T): T = withContext(Dispatchers.IO) {
+    internal suspend fun <T> read(work: (SQLiteDatabase) -> T): T = withContext(Dispatchers.IO) {
         mutex.withLock {
             try {
                 val db = database.writableDatabase
@@ -67,7 +68,18 @@ class Store(context: Context, name: String? = "lmchat.db") {
 
     /** Finishes what it started, even if the screen that asked for it is gone. */
     private suspend fun <T> write(work: (SQLiteDatabase) -> T): T = withContext(NonCancellable) {
-        read(work).also { changeCount.update { it + 1 } }
+        read(work).also { changed() }
+    }
+
+    private fun changed() = changeCount.update { it + 1 }
+
+    private val mergeCount = MutableStateFlow(0)
+    /** Goes up whenever something came from a backup or another device. */
+    val merges: StateFlow<Int> = mergeCount
+
+    internal fun merged() {
+        mergeCount.update { it + 1 }
+        changed()
     }
 
     suspend fun open() = read { }
@@ -75,21 +87,40 @@ class Store(context: Context, name: String? = "lmchat.db") {
     // Encryption
 
     /** Fails instead of ever saving plain text while encryption is on. */
-    private fun hide(text: String): String = when {
+    internal fun hide(text: String): String = when {
         text.isEmpty() || vaultState.value == Vault.OFF -> text
         else -> key().encrypt(text)
     }
 
-    private fun show(stored: String): String = when {
+    private fun show(stored: String): String = showOrNull(stored) ?: "[This text could not be decrypted]"
+
+    /** Null if it can't be decrypted. */
+    internal fun showOrNull(stored: String): String? = when {
         stored.isEmpty() || vaultState.value == Vault.OFF -> stored
         else -> try {
             key().decrypt(stored)
         } catch (_: GeneralSecurityException) {
-            "[This text could not be decrypted]"
+            null
         }
     }
 
+    internal fun hide(picture: ByteArray): ByteArray = if (vaultState.value == Vault.OFF) picture else key().encrypt(picture)
+
+    internal fun showOrNull(picture: ByteArray): ByteArray? = try {
+        if (vaultState.value == Vault.OFF) picture else key().decrypt(picture)
+    } catch (_: GeneralSecurityException) {
+        null
+    }
+
     private fun key(): SecretBox = box ?: throw Problem("LM Chat is locked.")
+
+    /** Null if there is no passphrase. */
+    private fun currentBox(): SecretBox? = if (vaultState.value == Vault.OFF) null else key()
+
+    /** For work in several steps, which must not go on once the app is locked. */
+    internal fun mustBeOpen() {
+        if (vaultState.value != Vault.OFF) key()
+    }
 
     /** Without a passphrase, the phone protects API keys. */
     private fun hideKey(key: String, box: SecretBox?): String = when {
@@ -193,14 +224,16 @@ class Store(context: Context, name: String? = "lmchat.db") {
                 val data = old?.decrypt(stored) ?: stored
                 db.update("images", ContentValues().apply { put("data", new?.encrypt(data) ?: data) }, "id = ?", arrayOf("$id"))
             }
-            for ((id, stored) in db.rows("SELECT id, api_key FROM providers") { it.getLong(0) to it.getString(1) }) {
-                // One that can't be read is left alone. The user is told when it is used.
-                val key = try {
-                    if (old == null || DeviceKey.isProtected(stored)) showKey(stored) else if (stored.isEmpty()) "" else old.decrypt(stored)
-                } catch (_: Problem) {
-                    continue
+            for ((table, column) in KEYS) {
+                for ((id, stored) in db.rows("SELECT id, $column FROM $table") { it.getLong(0) to it.getString(1) }) {
+                    // One that can't be read is left alone. The user is told when it is used.
+                    val key = try {
+                        if (old == null || DeviceKey.isProtected(stored)) showKey(stored) else if (stored.isEmpty()) "" else old.decrypt(stored)
+                    } catch (_: Problem) {
+                        continue
+                    }
+                    db.update(table, ContentValues().apply { put(column, hideKey(key, new)) }, "id = ?", arrayOf("$id"))
                 }
-                db.update("providers", ContentValues().apply { put("api_key", hideKey(key, new)) }, "id = ?", arrayOf("$id"))
             }
             db.delete("vault", null, null)
             if (vault != null) {
@@ -233,7 +266,7 @@ class Store(context: Context, name: String? = "lmchat.db") {
         val values = ContentValues().apply {
             put("name", hide(name))
             put("address", hide(address))
-            if (key != null || id == null) put("api_key", hideKey(key.orEmpty(), if (vaultState.value == Vault.OFF) null else key()))
+            if (key != null || id == null) put("api_key", hideKey(key.orEmpty(), currentBox()))
         }
         save(db, "providers", id, values)
     }
@@ -247,7 +280,7 @@ class Store(context: Context, name: String? = "lmchat.db") {
     }
 
     suspend fun saveAssistant(id: Long?, name: String, prompt: String): Long = write { db ->
-        save(db, "assistants", id, ContentValues().apply { put("name", hide(name)); put("prompt", hide(prompt)) })
+        save(db, "assistants", id, ContentValues().apply { put("name", hide(name)); put("prompt", hide(prompt)) }).also { edited(db, "assistants", it) }
     }
 
     suspend fun deleteAssistant(id: Long) = write { it.delete("assistants", "id = ?", arrayOf("$id")) }
@@ -256,20 +289,26 @@ class Store(context: Context, name: String? = "lmchat.db") {
 
     /** The one used last comes first. */
     suspend fun chats(): List<Chat> = read { db ->
-        db.rows("SELECT id, title, prompt, provider_id, model, temperature, context_size FROM chats ORDER BY changed_at DESC, id DESC", large = true) {
-            Chat(
-                id = it.getLong(0),
-                title = show(it.getString(1)),
-                prompt = show(it.getString(2)),
-                providerId = it.longOrNull(3),
-                model = it.stringOrNull(4),
-                temperature = it.getDouble(5),
-                contextSize = it.longOrNull(6)?.toInt(),
-            )
-        }
+        db.rows("SELECT $CHAT FROM chats ORDER BY changed_at DESC, id DESC", large = true, read = ::chat)
     }
 
+    /** Null if it is gone. */
+    suspend fun chat(id: Long): Chat? = read { db -> db.rows("SELECT $CHAT FROM chats WHERE id = ?", id, large = true, read = ::chat).firstOrNull() }
+
+    private fun chat(row: Cursor) = Chat(
+        id = row.getLong(0),
+        title = show(row.getString(1)),
+        prompt = show(row.getString(2)),
+        providerId = row.longOrNull(3),
+        model = row.stringOrNull(4),
+        temperature = row.getDouble(5),
+        contextSize = row.longOrNull(6)?.toInt(),
+    )
+
     suspend fun saveChat(chat: Chat): Long = write { db ->
+        // The server and the context size are not the same on every device, so they don't count as a change of the chat.
+        fun essence(chat: Chat) = chat.copy(id = 0, providerId = null, contextSize = null)
+        val isEdited = chat.id == 0L || db.rows("SELECT $CHAT FROM chats WHERE id = ?", chat.id, large = true, read = ::chat).any { essence(it) != essence(chat) }
         val values = ContentValues().apply {
             put("title", hide(chat.title))
             put("prompt", hide(chat.prompt))
@@ -279,8 +318,12 @@ class Store(context: Context, name: String? = "lmchat.db") {
             put("context_size", chat.contextSize)
             if (chat.id == 0L) put("changed_at", System.currentTimeMillis())
         }
-        save(db, "chats", chat.id.takeIf { it != 0L }, values)
+        save(db, "chats", chat.id.takeIf { it != 0L }, values).also { if (isEdited) edited(db, "chats", it) }
     }
+
+    /** The newest change counts when devices sync. */
+    private fun edited(db: SQLiteDatabase, table: String, id: Long) =
+        db.execSQL("UPDATE $table SET edited_at = MAX(?, edited_at + 1) WHERE id = ?", arrayOf<Any>(System.currentTimeMillis(), id))
 
     suspend fun deleteChat(id: Long) = write { it.delete("chats", "id = ?", arrayOf("$id")) }
 
@@ -288,7 +331,7 @@ class Store(context: Context, name: String? = "lmchat.db") {
         val images = db.rows("SELECT i.message_id, i.id FROM images i JOIN messages m ON m.id = i.message_id WHERE m.chat_id = ? ORDER BY i.id", chat) {
             it.getLong(0) to it.getLong(1)
         }.groupBy({ it.first }, { it.second })
-        db.rows("SELECT id, from_user, text, tokens, speed FROM messages WHERE chat_id = ? ORDER BY id", chat, large = true) {
+        db.rows("SELECT id, from_user, text, tokens, speed FROM messages WHERE chat_id = ? ORDER BY created_at, id", chat, large = true) {
             Message(it.getLong(0), it.getInt(1) != 0, show(it.getString(2)), images[it.getLong(0)].orEmpty(), it.longOrNull(3), it.doubleOrNull(4))
         }
     }
@@ -302,7 +345,9 @@ class Store(context: Context, name: String? = "lmchat.db") {
         speed: Double? = null,
     ): Long = write { db ->
         db.inTransaction {
-            val now = System.currentTimeMillis()
+            // A message from a device whose clock is fast must not end up below this one.
+            val last = db.rows("SELECT MAX(created_at) FROM messages WHERE chat_id = ?", chat) { it.longOrNull(0) }.single() ?: 0
+            val now = maxOf(System.currentTimeMillis(), last + 1)
             val found = db.update("chats", ContentValues().apply { put("changed_at", now) }, "id = ?", arrayOf("$chat"))
             if (found == 0) throw Problem("This chat was deleted.")
             val message = db.insertOrThrow("messages", null, ContentValues().apply {
@@ -316,7 +361,7 @@ class Store(context: Context, name: String? = "lmchat.db") {
             for (image in images) {
                 db.insertOrThrow("images", null, ContentValues().apply {
                     put("message_id", message)
-                    put("data", if (vaultState.value == Vault.OFF) image else key().encrypt(image))
+                    put("data", hide(image))
                 })
             }
             message
@@ -327,19 +372,14 @@ class Store(context: Context, name: String? = "lmchat.db") {
 
     /** A picture as it was attached, or null if it is gone or can't be read. */
     suspend fun image(id: Long): ByteArray? = read { db ->
-        val stored = db.rows("SELECT data FROM images WHERE id = ?", id, large = true) { it.getBlob(0) }.firstOrNull()
-        try {
-            if (stored == null || vaultState.value == Vault.OFF) stored else key().decrypt(stored)
-        } catch (_: GeneralSecurityException) {
-            null
-        }
+        db.rows("SELECT data FROM images WHERE id = ?", id, large = true) { it.getBlob(0) }.firstOrNull()?.let(::showOrNull)
     }
 
     // Translations
 
     /** The newest comes first. */
     suspend fun translations(): List<Translation> = read { db ->
-        db.rows("SELECT id, from_language, to_language, source, result FROM translations ORDER BY id DESC", large = true) {
+        db.rows("SELECT id, from_language, to_language, source, result FROM translations ORDER BY created_at DESC, id DESC", large = true) {
             Translation(it.getLong(0), it.getString(1), it.getString(2), show(it.getString(3)), show(it.getString(4)))
         }
     }
@@ -356,6 +396,29 @@ class Store(context: Context, name: String? = "lmchat.db") {
 
     /** Null deletes the whole history. */
     suspend fun deleteTranslation(id: Long?) = write { it.delete("translations", if (id == null) null else "id = ?", id?.let { i -> arrayOf("$i") }) }
+
+    // Secrets: the code for backups and the keys of paired computers
+
+    /** By name. Those that can't be read anymore are left out. */
+    suspend fun secrets(): Map<String, String> = read { db ->
+        mustBeOpen()
+        db.rows("SELECT name, value FROM secrets ORDER BY id") { it.getString(0) to it.getString(1) }.mapNotNull { (name, stored) ->
+            try {
+                name to showKey(stored)
+            } catch (_: Problem) {
+                null
+            }
+        }.toMap()
+    }
+
+    suspend fun saveSecret(name: String, value: String) = write { db ->
+        db.execSQL(
+            "INSERT INTO secrets (name, value) VALUES (?1, ?2) ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+            arrayOf(name, hideKey(value, currentBox())),
+        )
+    }
+
+    suspend fun deleteSecret(name: String) = write { it.delete("secrets", "name = ?", arrayOf(name)) }
 
     // Settings. These are never encrypted.
 
@@ -374,6 +437,8 @@ class Store(context: Context, name: String? = "lmchat.db") {
     fun close() = database.close()
 
     private companion object {
+        const val CHAT = "id, title, prompt, provider_id, model, temperature, context_size"
+
         /** Columns with text that is encrypted. Pictures and API keys are handled on their own. */
         val ENCRYPTED = mapOf(
             "providers" to listOf("name", "address"),
@@ -382,5 +447,8 @@ class Store(context: Context, name: String? = "lmchat.db") {
             "messages" to listOf("text"),
             "translations" to listOf("source", "result"),
         )
+
+        /** Columns that the phone protects while there is no passphrase */
+        val KEYS = mapOf("providers" to "api_key", "secrets" to "value")
     }
 }

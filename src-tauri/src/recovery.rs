@@ -92,13 +92,14 @@ fn replace(app: &AppHandle, broken: &WebviewWindow) -> tauri::Result<()> {
     let number = broken.label().strip_prefix("main-").and_then(|n| n.parse().ok()).unwrap_or(1) + 1;
     let mut config = app.config().app.windows[0].clone();
     config.label = format!("main-{number}");
-    let window = WebviewWindowBuilder::from_config(app, &config)?.build()?;
+    let window = WebviewWindowBuilder::from_config(app, &config)?.visible(broken.is_visible().unwrap_or(true)).build()?;
     if broken.is_maximized().unwrap_or(false) {
         let _ = window.maximize();
     } else if let (Ok(at), Ok(size)) = (broken.outer_position(), broken.inner_size()) {
         let _ = window.set_position(at);
         let _ = window.set_size(size);
     }
+    let _ = crate::title_bar::paint(&window);
     watch(&window)?;
     // Last, because the app ends when no window is left.
     broken.destroy()

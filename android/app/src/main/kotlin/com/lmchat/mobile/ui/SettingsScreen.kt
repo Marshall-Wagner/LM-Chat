@@ -40,6 +40,8 @@ import com.lmchat.mobile.data.Vault
 sealed interface Page {
     data class EditServer(val provider: Provider?) : Page
     data class EditAssistant(val assistant: Assistant?) : Page
+    data object Backup : Page
+    data object Syncing : Page
     data object TurnOn : Page
     data object ChangePassphrase : Page
     data object TurnOff : Page
@@ -59,6 +61,8 @@ fun SettingsScreen(app: LmChat, state: SettingsState) {
         null -> Overview(app, state)
         is Page.EditServer -> ServerPage(app, page.provider, close)
         is Page.EditAssistant -> AssistantPage(app, page.assistant, close)
+        Page.Backup -> BackupPage(app, close)
+        Page.Syncing -> SyncPage(app, close)
         else -> EncryptionPage(app, page, close)
     }
 }
@@ -69,6 +73,8 @@ private fun Overview(app: LmChat, state: SettingsState) = SettingsPage("Settings
     val vault by app.store.vault.collectAsState()
     val providers by saved(app, null) { providers() }
     val assistants by saved(app, emptyList()) { assistants() }
+    val backups by saved(app, null) { app.backups.status() }
+    val computers by saved(app, emptyList()) { app.sync.computers() }
 
     Section("Servers") {
         for (provider in providers.orEmpty()) Entry(provider.name, provider.address) { state.page = Page.EditServer(provider) }
@@ -79,6 +85,19 @@ private fun Overview(app: LmChat, state: SettingsState) = SettingsPage("Settings
         Explanation("Instructions that you can choose in the settings of a chat, for example for a role or a style.")
         for (assistant in assistants) Entry(assistant.name, assistant.prompt) { state.page = Page.EditAssistant(assistant) }
         TextButton(onClick = { state.page = Page.EditAssistant(null) }) { Text("Add an assistant") }
+    }
+    Section("Your data") {
+        val lastBackup = backups?.last?.let(::dateAndTime)
+        Entry(
+            "Backups",
+            when {
+                backups?.auto != true -> "Save your chats to a file, or import them"
+                backups?.problem != null -> "The last automatic backup did not work"
+                lastBackup != null -> "Automatic, the last one on $lastBackup"
+                else -> "Automatic"
+            },
+        ) { state.page = Page.Backup }
+        Entry("Sync with a computer", computers.joinToString { it.name }.ifEmpty { "Have the same chats in LM Chat on your computer" }) { state.page = Page.Syncing }
     }
     Section("Security") {
         if (vault == Vault.OFF) {

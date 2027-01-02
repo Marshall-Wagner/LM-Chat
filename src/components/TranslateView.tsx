@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ProviderRow,
   TRANSLATION,
@@ -9,6 +9,7 @@ import {
   onChatChunk,
   onFallback,
   onThinking,
+  onTranslationPart,
   setSetting,
   setTranslatorPrompt,
   stopReply,
@@ -16,7 +17,8 @@ import {
   translatorPrompt,
 } from '../lib/api';
 import { draftOf, keepDraft } from '../lib/drafts';
-import { useModels } from '../lib/models';
+import { DOCUMENT_NAMES, DOCUMENT_TYPES, isDocument, plainText, readDocument } from '../lib/files';
+import { contextOf, useModels } from '../lib/models';
 import { about } from '../lib/money';
 import { LANGUAGES, TRANSLATOR_PROMPT } from '../lib/translator';
 import Status from './Status';
@@ -24,6 +26,9 @@ import Status from './Status';
 interface Props {
   /** The view stays loaded while the user looks at something else, to keep its text. */
   hidden: boolean;
+  /** Put the cursor into the box for the text. */
+  typeNow: boolean;
+  onTyping: () => void;
   /** Goes up when translations were imported */
   imports: number;
   providers: ProviderRow[];
@@ -39,20 +44,36 @@ interface Settings {
   history: boolean;
 }
 
-export default function TranslateView({ hidden, imports, providers, onToast }: Props) {
+export default function TranslateView({ hidden, typeNow, onTyping, imports, providers, onToast }: Props) {
   const [settings, setSettings] = useState<Settings>({ providerId: -1, model: '', from: '', to: 'English', history: false });
   const [prompt, setPrompt] = useState(TRANSLATOR_PROMPT);
   const [history, setHistory] = useState<TranslationRow[]>([]);
   const [input, setInput] = useState(() => draftOf(TRANSLATION).text);
   useEffect(() => keepDraft(TRANSLATION, input), [input]);
   const [output, setOutput] = useState('');
+  /** Of a long text, the translation of the parts before the one that is being written */
+  const [done, setDone] = useState('');
   /** Speed and cost of the last translation. */
   const [stats, setStats] = useState('');
-  const [run, setRun] = useState<{ since: number; thinking: boolean } | null>(null);
+  const [run, setRun] = useState<{ since: number; thinking: boolean; part: string } | null>(null);
+  const [reading, setReading] = useState('');
+  const fileRef = useRef<HTMLInputElement>(null);
+  const fromFile = useRef('');
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (!typeNow) return;
+    inputRef.current?.focus();
+    // What is translated already can be typed or pasted over.
+    if (output && !run) inputRef.current?.select();
+    onTyping();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [typeNow, onTyping]);
 
   const provider = providers.find((p) => p.id === settings.providerId) ?? providers[0];
   const models = useModels(hidden ? undefined : provider, onToast);
-  const model = models.find((m) => m.id === settings.model)?.id ?? models[0]?.id ?? '';
+  const modelInfo = models.find((m) => m.id === settings.model) ?? models[0];
+  const model = modelInfo?.id ?? '';
   const { from, to } = settings;
 
   const save = (patch: Partial<Settings>) => {
@@ -71,6 +92,11 @@ export default function TranslateView({ hidden, imports, providers, onToast }: P
       onChatChunk((e) => mine(e) && setOutput((text) => text + e.delta)),
       onThinking((e) => mine(e) && setRun((r) => r && { ...r, thinking: true })),
       onFallback((e) => mine(e) && setOutput('')), // drop the partial text from the provider that failed
+      onTranslationPart(({ part, parts, done }) => {
+        setDone(done);
+        setOutput('');
+        setRun((r) => r && { ...r, thinking: false, part: ` part ${part} of ${parts}` });
+      }),
     ];
     return () => listeners.forEach((l) => l.then((unlisten) => unlisten()));
   }, [onToast]);
@@ -93,24 +119,50 @@ export default function TranslateView({ hidden, imports, providers, onToast }: P
 
   const start = async () => {
     const text = input.trim();
-    if (!text || run) return;
+    if (!text || run || reading) return;
     if (!provider) return onToast('warn', 'Add a provider in Settings first.');
     if (!model) return onToast('warn', 'Pick a model first.');
     setOutput('');
     setStats('');
-    setRun({ since: Date.now(), thinking: false });
+    setRun({ since: Date.now(), thinking: false, part: '' });
     try {
-      const done = await translate({ providerId: provider.id, model, prompt, from, to, text });
-      setOutput(done.text);
-      const speed = done.tokens_per_sec === null ? '' : `${done.tokens_per_sec.toFixed(1)} tokens/s`;
-      setStats([speed, about(done.cost)].filter(Boolean).join(', '));
-      const row = done.saved;
+      const { size: contextSize } = await contextOf(model, modelInfo);
+      const result = await translate({ providerId: provider.id, model, prompt, from, to, text, contextSize });
+      setOutput(result.text);
+      const speed = result.tokens_per_sec === null ? '' : `${result.tokens_per_sec.toFixed(1)} tokens/s`;
+      setStats([speed, about(result.cost)].filter(Boolean).join(', '));
+      const row = result.saved;
       if (row) setHistory((rows) => [row, ...rows]);
+      if (result.problem) onToast('err', `Only the beginning was translated. ${result.problem}`);
     } catch (e) {
       setOutput('');
       onToast('err', String(e));
     } finally {
+      setDone('');
       setRun(null);
+    }
+  };
+
+  /** Puts the text of a file into the box. */
+  const openFile = async (file: File | undefined) => {
+    if (!file || run || reading) return;
+    if (!isDocument(file)) return onToast('warn', `Only ${DOCUMENT_NAMES} can be opened.`);
+    try {
+      const content = await readDocument(file, false, setReading);
+      const text = plainText(content);
+      if (content.isScan) onToast('warn', `${file.name} has hardly any text, so it is probably a scan. The translator can only read text.`);
+      if (!text) return;
+      // Nothing is lost if the text came from a file, or was translated and is in the history.
+      const isTyped = input.trim() && input !== fromFile.current && !output;
+      if (isTyped && !confirm(`Replace what you typed with the text from ${file.name}?`)) return;
+      fromFile.current = text;
+      setInput(text);
+      setOutput('');
+      setStats('');
+    } catch (e) {
+      onToast('err', e instanceof Error ? e.message : String(e));
+    } finally {
+      setReading('');
     }
   };
 
@@ -144,7 +196,7 @@ export default function TranslateView({ hidden, imports, providers, onToast }: P
       (e) => onToast('err', String(e))
     );
 
-  const shown = withoutThinking(output);
+  const shown = done + withoutThinking(output);
   return (
     <main className="main translate" hidden={hidden}>
       <div className="chat-header">
@@ -195,11 +247,18 @@ export default function TranslateView({ hidden, imports, providers, onToast }: P
           </div>
           <div className="translate-texts">
             <textarea
+              ref={inputRef}
               dir="auto"
               value={input}
+              readOnly={!!reading}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && e.ctrlKey) start();
+              }}
+              onPaste={(e) => {
+                if (e.clipboardData.files.length === 0 || e.clipboardData.getData('text/plain')) return;
+                e.preventDefault();
+                openFile(e.clipboardData.files[0]);
               }}
               placeholder="Text to translate (Ctrl+Enter to start)"
             />
@@ -209,14 +268,19 @@ export default function TranslateView({ hidden, imports, providers, onToast }: P
             {run ? (
               <button className="primary" onClick={() => stopReply(TRANSLATION).catch((e) => onToast('err', String(e)))}>Stop</button>
             ) : (
-              <button className="primary" onClick={start} disabled={!input.trim()}>Translate</button>
+              <button className="primary" onClick={start} disabled={!input.trim() || !!reading}>Translate</button>
             )}
+            <input ref={fileRef} type="file" accept={DOCUMENT_TYPES} hidden onChange={(e) => {
+              openFile(e.target.files?.[0]);
+              e.target.value = ''; // so the same file can be picked again
+            }} />
+            <button disabled={!!run || !!reading} title={`Takes the text from ${DOCUMENT_NAMES}`} onClick={() => fileRef.current?.click()}>Open file</button>
             <button disabled={!!run || (!input && !output)} onClick={() => { setInput(''); setOutput(''); setStats(''); }}>Clear</button>
             <span className="translate-status" role="status">
               {run ? (
-                <Status label={shown ? 'Translating' : run.thinking || output ? 'Thinking' : 'Waiting for the server'} since={run.since} />
+                <Status label={shown || run.part ? `Translating${run.part}` : run.thinking || output ? 'Thinking' : 'Waiting for the server'} since={run.since} />
               ) : (
-                stats
+                reading || stats
               )}
             </span>
             <button disabled={!!run || !output} onClick={copy}>Copy translation</button>

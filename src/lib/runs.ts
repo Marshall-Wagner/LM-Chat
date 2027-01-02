@@ -71,6 +71,13 @@ export function useRuns(onToast: Toast) {
     [onToast]
   );
 
+  /** Read the messages again, after some were added from elsewhere. */
+  const refresh = useCallback((id: number) => {
+    listMessages(id)
+      .then((messages) => setOpen((o) => (o?.id === id ? { id, messages } : o)))
+      .catch(() => undefined);
+  }, []);
+
   const start = useCallback(
     async (id: number, request: string, before: number, send: () => Promise<void>) => {
       const fresh: Run = {
@@ -93,7 +100,7 @@ export function useRuns(onToast: Toast) {
     [onToast]
   );
 
-  return { runs, messages: open?.messages ?? [], load, start, answer };
+  return { runs, messages: open?.messages ?? [], load, refresh, start, answer };
 }
 
 function shorten(s: string, n: number) {

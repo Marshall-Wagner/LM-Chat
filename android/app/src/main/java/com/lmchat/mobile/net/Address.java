@@ -1,12 +1,14 @@
 package com.lmchat.mobile.net;
 
 import java.util.Locale;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** What can be told from the address of a server, as the user typed it. */
 public final class Address {
     private static final Pattern VERSION = Pattern.compile("v\\d.*");
     private static final Pattern IPV4 = Pattern.compile("\\d{1,3}(\\.\\d{1,3}){3}");
+    private static final Pattern PORT = Pattern.compile(":(\\d+)$");
     private static final String[] HOME_NAMES = {".local", ".lan", ".home", ".internal", ".localhost"};
 
     private Address() {}
@@ -76,6 +78,25 @@ public final class Address {
             }
         }
         return false;
+    }
+
+    /**
+     * Whether two addresses lead to the same server. The computer calls itself localhost, which a
+     * phone can't, and the /v1 at the end is optional.
+     */
+    public static boolean isSameServer(String one, String other) {
+        boolean sameHost = host(one).equals(host(other)) || (isThisPhone(one) || isThisPhone(other)) && isLocal(one) && isLocal(other);
+        return sameHost && withoutHost(one).equals(withoutHost(other));
+    }
+
+    /** Scheme, port and path */
+    private static String withoutHost(String address) {
+        String base = withoutSlash(address);
+        base = base.endsWith("/v1") ? base.substring(0, base.length() - 3) : base;
+        String scheme = base.split("://", 2)[0].toLowerCase(Locale.ROOT);
+        String[] parts = afterScheme(base).split("/", 2);
+        Matcher port = PORT.matcher(parts[0]);
+        return scheme + ":" + (port.find() ? port.group(1) : scheme.equals("https") ? "443" : "80") + "/" + (parts.length > 1 ? parts[1] : "");
     }
 
     /** What is wrong with an address, or null if it can be used. */

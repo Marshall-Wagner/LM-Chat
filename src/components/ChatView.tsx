@@ -4,7 +4,6 @@ import {
   ApprovalMode,
   ConversationRow,
   Mode,
-  ModelInfo,
   ModelPrice,
   PersonaRow,
   PlainMessage,
@@ -14,7 +13,6 @@ import {
   agentSend,
   chatSend,
   chooseFolder,
-  detectContextSize,
   getSetting,
   modelPrice,
   openLink,
@@ -29,12 +27,15 @@ import {
   trimMessages,
 } from '../lib/api';
 import { draftOf, keepDraft } from '../lib/drafts';
+import { Doc, chosenPages, writeDocuments } from '../lib/documents';
+import { DOCUMENT_NAMES, DOCUMENT_TYPES, isDocument, readDocument } from '../lib/files';
 import { Command, commandsFor, isBuiltIn, parseCommand, typedName } from '../lib/commands';
-import { useModels } from '../lib/models';
+import { contextOf, useModels } from '../lib/models';
 import { about, dollars } from '../lib/money';
 import { Persona, toPersona } from '../lib/presets';
 import { Run } from '../lib/runs';
 import ApprovalCard from './ApprovalCard';
+import Attachments from './Attachments';
 import CommandMenu from './CommandMenu';
 import MessageText from './MessageText';
 import PersonaEditor from './PersonaEditor';
@@ -60,6 +61,9 @@ interface Props {
   messages: PlainMessage[];
   /** Set while a reply is being written here. */
   run?: Run;
+  /** Put the cursor into the message box. */
+  typeNow: boolean;
+  onTyping: () => void;
   onLoad: (id: number) => void;
   onStart: (id: number, request: string, before: number, send: () => Promise<void>) => Promise<void>;
   onAnswer: (id: number, approval: Approval, choice: 'once' | 'all' | 'no') => void;
@@ -79,13 +83,16 @@ interface Props {
 /** Tokens kept free for the reply: an eighth of the window. */
 const roomForReply = (size: number) => Math.min(8192, Math.max(1024, Math.floor(size / 8)));
 
+/** Tokens for the chat and the reply. An agent also needs room for what it reads. */
+const roomForChat = (size: number, mode: Mode, systemPrompt: string) => Math.max(0, (mode === 'agent' ? Math.floor(size / 2) : size) - estimateTokens(systemPrompt));
+
 const STAGES: { id: Stage; label: string; hint: string }[] = [
   { id: 'plan', label: 'Plan', hint: 'Only looks at your files and writes a plan. Nothing is changed.' },
   { id: 'act', label: 'Act', hint: 'Does things: changes files and runs commands.' },
 ];
 
 export default function ChatView({
-  mode, conversation, messages: saved, run, onLoad, onStart, onAnswer, providers, personas, commands: ownCommands, tools, refreshPersonas,
+  mode, conversation, messages: saved, run, typeNow, onTyping, onLoad, onStart, onAnswer, providers, personas, commands: ownCommands, tools, refreshPersonas,
   onChange, onPrices, onToast,
 }: Props) {
   const sending = !!run;
@@ -134,12 +141,21 @@ export default function ChatView({
 
   // Data URLs, appended to the message text as markdown images.
   const [attachments, setAttachments] = useState(() => draftOf(conversation.id).images);
-  useEffect(() => keepDraft(conversation.id, input, attachments), [conversation.id, input, attachments]);
+  const [documents, setDocuments] = useState(() => draftOf(conversation.id).documents);
+  const [reading, setReading] = useState('');
+  useEffect(() => keepDraft(conversation.id, input, attachments, documents), [conversation.id, input, attachments, documents]);
+  const hasAttachments = attachments.length + documents.length > 0;
 
   const [ctxSize, setCtxSize] = useState(DEFAULT_CONTEXT);
   const scrollRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (!typeNow) return;
+    inputRef.current?.focus();
+    onTyping();
+  }, [typeNow, onTyping]);
 
   // Guards provider, model, temperature and presets against accidental edits.
   // Saved per chat in settings as `lock:<id>`.
@@ -286,12 +302,17 @@ export default function ChatView({
   const spent = saved.reduce((sum, m) => sum + (m.cost ?? 0), 0);
   const pct = ctxSize > 0 ? Math.min(100, Math.round((usedTokens / ctxSize) * 100)) : 0;
   const meterClass = pct >= 95 ? 'over' : pct >= 80 ? 'warn' : '';
+  // A third is kept for questions about them. Otherwise they would be left out of the chat right after the first one.
+  const roomForDocuments = Math.floor(((roomForChat(ctxSize, mode, systemPrompt) - roomForReply(ctxSize)) * 2) / 3);
 
   /**
    * Sends a message and starts the reply. With `typed`, that is what the chat shows and
    * keeps, while the model gets `text`. Returns false if something is missing.
    */
-  const send = (text: string, { typed, to = stage, look = false, images = [] }: { typed?: string; to?: Stage; look?: boolean; images?: string[] } = {}) => {
+  const send = (
+    text: string,
+    { typed, to = stage, look = false, images = [], docs = [] }: { typed?: string; to?: Stage; look?: boolean; images?: string[]; docs?: Doc[] } = {}
+  ) => {
     if (sending) return false;
     const { provider, model, info } = choice(to);
     if (!provider) {
@@ -311,8 +332,10 @@ export default function ChatView({
       onToast('warn', 'Agents edit one image at a time. This one works on the last image you attached.');
     }
 
-    const withImages = (words: string) => [words, images.map((a, i) => `![image ${i + 1}](${a})`).join('\n')].filter(Boolean).join('\n\n');
-    const shown = withImages(typed ?? text);
+    // Models answer better when the question comes after a long text.
+    const before = writeDocuments(docs, roomForDocuments).map((d) => d?.text);
+    const withAttachments = (words: string) => [...before, words, images.map((a, i) => `![image ${i + 1}](${a})`).join('\n')].filter(Boolean).join('\n\n');
+    const shown = withAttachments(typed ?? text);
     onStart(conversation.id, shown, messages.length, async () => {
       try {
         if (to !== stage) await changeStage(to);
@@ -320,10 +343,9 @@ export default function ChatView({
         onToast('err', String(e));
       }
       const { size } = await contextOf(model, info).catch(() => ({ size: DEFAULT_CONTEXT }));
-      // An agent also needs room for what it reads.
-      const room = (mode === 'agent' ? Math.floor(size / 2) : size) - estimateTokens(systemPrompt);
+      const room = roomForChat(size, mode, systemPrompt);
       let history: [string, string][] = messages.map((m) => [m.role, m.content]);
-      const keep = await trimMessages([...history.map((h) => h[1]), withImages(text)].map(countable), Math.max(0, room), roomForReply(size));
+      const keep = await trimMessages([...history.map((h) => h[1]), withAttachments(text)].map(countable), room, roomForReply(size));
       if (keep.length <= history.length) {
         const total = history.length;
         history = history.slice(keep[0]);
@@ -331,7 +353,7 @@ export default function ChatView({
         while (history[0]?.[0] === 'assistant') history.shift();
         onToast('info', `The chat is longer than ${model} can read. The oldest messages were left out (${total - history.length} of ${total}).`);
       }
-      history.push(['user', withImages(text)]);
+      history.push(['user', withAttachments(text)]);
 
       const request = {
         providerId: provider.id,
@@ -371,7 +393,12 @@ export default function ChatView({
   /** Sends what is in the message box. */
   const submit = () => {
     const text = input.trim();
-    if (!text && attachments.length === 0) return;
+    if ((!text && !hasAttachments) || reading) return;
+    const wrong = documents.find((d) => !chosenPages(d));
+    if (wrong) {
+      onToast('warn', `Type which ${wrong.unit}s of ${wrong.name} to send, such as 1-${Math.min(5, wrong.pages.length)}.`);
+      return;
+    }
     const called = mode === 'agent' ? parseCommand(input) : null;
     let ok: boolean;
     if (called) {
@@ -384,13 +411,14 @@ export default function ChatView({
         onToast('warn', 'Choose a folder first.');
         return;
       }
-      ok = send(command.prompt(called.rest), { typed: text, to: command.stage, look: command.look, images: attachments });
+      ok = send(command.prompt(called.rest), { typed: text, to: command.stage, look: command.look, images: attachments, docs: documents });
     } else {
-      ok = send(text, { images: attachments });
+      ok = send(text, { images: attachments, docs: documents });
     }
     if (!ok) return;
     type('');
     setAttachments([]);
+    setDocuments([]);
   };
 
   const onKey = (e: React.KeyboardEvent) => {
@@ -456,9 +484,35 @@ export default function ChatView({
 
   const pickFiles = async (files: FileList | null) => {
     if (!files) return;
-    for (const f of Array.from(files).filter((f) => f.type.startsWith('image/')).slice(0, 4)) {
+    const all = Array.from(files);
+    const images = all.filter((f) => f.type.startsWith('image/'));
+    const docs = all.filter(isDocument);
+    if (images.length + docs.length === 0 && all.length > 0) onToast('warn', `Only images and ${DOCUMENT_NAMES} can be attached.`);
+    for (const f of images.slice(0, 4)) {
       const b64 = await readAsDataUrl(f);
       setAttachments((a) => [...a, b64]);
+    }
+    for (const f of docs.slice(0, 4)) await attachDocument(f);
+  };
+
+  const attachDocument = async (file: File) => {
+    // Agents only look at one image, the one they edit.
+    const canSee = mode === 'chat' && modelInfo?.vision !== false;
+    try {
+      const { unit, pages, titles, pictures, isScan } = await readDocument(file, canSee, setReading);
+      const scan = `${file.name} has hardly any text, so it is probably a scan.`;
+      if (pictures.length > 0) {
+        setAttachments((a) => [...a, ...pictures]);
+        const which = pictures.length < pages.length ? `The first ${pictures.length} of its ${pages.length} pages were` : pages.length > 1 ? 'Its pages were' : 'Its page was';
+        onToast('info', `${scan} ${which} attached as pictures.`);
+      } else if (isScan) {
+        onToast('warn', `${scan} ${mode === 'agent' ? 'Agents can only read text in PDFs. A chat with a model that can see images can read scans.' : 'Pick a model that can see images and attach it again.'}`);
+      }
+      if (pages.some(Boolean)) setDocuments((d) => [...d, { name: file.name, unit, pages, titles, chosen: pages.length > 1 ? `1-${pages.length}` : '1' }]);
+    } catch (e) {
+      onToast('err', e instanceof Error ? e.message : String(e));
+    } finally {
+      setReading('');
     }
   };
 
@@ -708,16 +762,15 @@ export default function ChatView({
         )}
       </div>
 
-      {attachments.length > 0 && (
-        <div className="thumb-list">
-          {attachments.map((a, i) => (
-            <div className="thumb" key={i}>
-              <img src={a} alt={`attachment ${i + 1}`} />
-              <button className="x" onClick={() => setAttachments((arr) => arr.filter((_, j) => j !== i))}>✕</button>
-            </div>
-          ))}
-        </div>
-      )}
+      <Attachments
+        images={attachments}
+        documents={documents}
+        reading={reading}
+        room={roomForDocuments}
+        model={model}
+        onImages={setAttachments}
+        onDocuments={setDocuments}
+      />
 
       <div className="composer">
         {started !== undefined && (
@@ -729,11 +782,11 @@ export default function ChatView({
             onEdit={(row) => setEditor({ kind: 'command', row })}
           />
         )}
-        <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={(e) => {
+        <input ref={fileRef} type="file" accept={`image/*,${DOCUMENT_TYPES}`} multiple hidden onChange={(e) => {
           pickFiles(e.target.files);
           e.target.value = ''; // so the same file can be picked again
         }} />
-        <button title="Attach image" onClick={() => fileRef.current?.click()}>Attach</button>
+        <button title={`Attach images, or ${DOCUMENT_NAMES}`} disabled={!!reading} onClick={() => fileRef.current?.click()}>Attach</button>
         <textarea
           ref={inputRef}
           value={input}
@@ -753,7 +806,7 @@ export default function ChatView({
             Stop
           </button>
         ) : (
-          <button className="primary" onClick={submit} disabled={!input.trim() && attachments.length === 0}>Send</button>
+          <button className="primary" onClick={submit} disabled={(!input.trim() && !hasAttachments) || !!reading}>Send</button>
         )}
       </div>
 
@@ -827,12 +880,6 @@ const countable = (content: string) => content.replace(IMAGES, ' '.repeat(4000))
 
 function fmt(n: number) {
   return n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
-}
-
-/** Size of a model's context window in tokens, and whether the user typed it in. */
-async function contextOf(model: string, info?: ModelInfo) {
-  const own = parseInt((await getSetting(`ctx_override:${model}`)) || '0', 10);
-  return own > 0 ? { size: own, own: true } : { size: await detectContextSize(model, info?.context_length), own: false };
 }
 
 function readAsDataUrl(f: File): Promise<string> {

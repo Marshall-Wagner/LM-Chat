@@ -121,6 +121,16 @@ fun ChatScreen(app: LmChat, state: ChatState, onAddServer: () -> Unit) {
             }
         }
     }
+    // A backup or a computer can have changed the chat that is open.
+    val merges by app.store.merges.collectAsState()
+    LaunchedEffect(merges) {
+        val open = state.chat
+        if (merges == 0 || open.id == 0L) return@LaunchedEffect
+        app.attempt {
+            val saved = app.store.chat(open.id)
+            if (state.chat === open) if (saved == null) state.new() else state.update(saved)
+        }
+    }
     // LM Studio only tells how much fits into a chat once the model is loaded, which the first message does.
     LaunchedEffect(chat.providerId, isRunning) { if (!isRunning) chat.providerId?.let { app.models.load(it) } }
 
@@ -133,7 +143,8 @@ fun ChatScreen(app: LmChat, state: ChatState, onAddServer: () -> Unit) {
         val text = state.draft.text.trim()
         val pictures = state.pictures.toList()
         if (isRunning || (text.isEmpty() && pictures.isEmpty())) return
-        if (chat.model == null) {
+        // Chats from another device can use a server that this phone doesn't know.
+        if (chat.model == null || chat.providerId == null) {
             choosesModel = true
             return
         }

@@ -1,5 +1,6 @@
 package com.lmchat.mobile.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -42,6 +43,8 @@ import com.lmchat.mobile.LmChat
 import com.lmchat.mobile.chat.Running
 import com.lmchat.mobile.data.Message
 import com.lmchat.mobile.data.Problem
+import com.lmchat.mobile.text.Document
+import com.lmchat.mobile.text.splitDocuments
 import com.lmchat.mobile.text.withoutThoughts
 import java.util.Locale
 
@@ -84,7 +87,7 @@ fun MessageList(
                         FromUser(app, message)
                     } else {
                         val isLast = message === visible.last()
-                        FromModel(message, onQuote, onAgain = onAgain.takeIf { isLast && running == null && problem == null })
+                        FromModel(app, message, onQuote, onAgain = onAgain.takeIf { isLast && running == null && problem == null })
                     }
                 }
             }
@@ -113,26 +116,44 @@ fun MessageList(
 @Composable
 private fun FromUser(app: LmChat, message: Message) {
     val context = LocalContext.current
+    val (documents, text) = remember(message.text) { splitDocuments(message.text) }
     Column(Modifier.fillMaxWidth().padding(start = 40.dp), horizontalAlignment = Alignment.End) {
-        if (message.images.isNotEmpty()) {
-            Row(Modifier.horizontalScroll(rememberScrollState()).padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                for (image in message.images) StoredPicture(app, image)
-            }
-        }
-        if (message.text.isNotEmpty()) {
+        StoredPictures(app, message)
+        for (document in documents) AttachedDocument(document)
+        if (text.isNotEmpty()) {
             Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(18.dp, 18.dp, 4.dp, 18.dp)) {
-                SelectionContainer { Text(message.text, Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) }
+                SelectionContainer { Text(text, Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) }
             }
-            SmallAction("Copy") { context.copyText(message.text) }
+            SmallAction("Copy") { context.copyText(text) }
+        }
+    }
+}
+
+/** How much of a document is shown, in characters. All of it could be a whole book. */
+private const val SHOWN = 5000
+
+/** A tap shows its text. */
+@Composable
+private fun AttachedDocument(document: Document) {
+    var isOpen by remember { mutableStateOf(false) }
+    Surface(Modifier.padding(bottom = 6.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = MaterialTheme.shapes.medium) {
+        Column(Modifier.clickable { isOpen = !isOpen }.padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Text(document.name)
+            Text(document.pages, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (isOpen) {
+                val text = if (document.text.length > SHOWN) document.text.take(SHOWN) + "\n\n[The rest is only shown on the computer]" else document.text
+                Text(text, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall)
+            }
         }
     }
 }
 
 @Composable
-private fun FromModel(message: Message, onQuote: (String) -> Unit, onAgain: (() -> Unit)?) {
+private fun FromModel(app: LmChat, message: Message, onQuote: (String) -> Unit, onAgain: (() -> Unit)?) {
     val context = LocalContext.current
     val text = remember(message.text) { withoutThoughts(message.text).ifEmpty { message.text } }
     Column(Modifier.fillMaxWidth()) {
+        StoredPictures(app, message)
         SelectionContainer { MarkdownText(text) }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             SmallAction("Copy") { context.copyText(text) }
@@ -142,6 +163,14 @@ private fun FromModel(message: Message, onQuote: (String) -> Unit, onAgain: (() 
             val numbers = listOfNotNull(message.tokens?.let { "$it tokens" }, message.speed?.let { String.format(Locale.US, "%.1f tokens/s", it) })
             Text(numbers.joinToString(", "), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+    }
+}
+
+@Composable
+private fun StoredPictures(app: LmChat, message: Message) {
+    if (message.images.isEmpty()) return
+    Row(Modifier.horizontalScroll(rememberScrollState()).padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (image in message.images) StoredPicture(app, image)
     }
 }
 

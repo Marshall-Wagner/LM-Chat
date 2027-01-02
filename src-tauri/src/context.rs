@@ -55,6 +55,42 @@ pub fn trim_to_budget(messages: &[String], budget_tokens: usize, reserve_for_rep
     kept
 }
 
+/// Cuts a long text into parts of at most `max` tokens, if possible between paragraphs, or else
+/// between lines, sentences or words. Together they are the whole text.
+pub fn split_text(text: &str, max: usize) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while let Some(end) = end_of_budget(rest, max) {
+        let window = &rest[..end];
+        // A very short part would be a waste, so a better place has to be in the second half.
+        let after = |marks: &[&str]| marks.iter().filter_map(|m| window.rfind(m).map(|at| at + m.len())).max().filter(|at| *at > end / 2);
+        let at = after(&["\n\n"])
+            .or_else(|| after(&["\n"]))
+            .or_else(|| after(&[". ", "! ", "? ", "\u{3002}", "\u{ff01}", "\u{ff1f}"]))
+            .or_else(|| after(&[" "]))
+            .unwrap_or(end);
+        let (part, next) = rest.split_at(at);
+        parts.push(part);
+        rest = next;
+    }
+    if !rest.trim().is_empty() || parts.is_empty() {
+        parts.push(rest);
+    }
+    parts
+}
+
+/// Where the text goes over the budget, counted like in `estimate_tokens`. None if it fits.
+fn end_of_budget(text: &str, max: usize) -> Option<usize> {
+    let (mut ascii, mut other) = (0usize, 0usize);
+    for (at, c) in text.char_indices() {
+        if c.is_ascii() { ascii += 1 } else { other += 1 }
+        if ascii.div_ceil(3) + other > max.max(1) {
+            return Some(at);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,6 +102,24 @@ mod tests {
         assert_eq!(trim_to_budget(&messages, 450, 100), [7, 8, 9]);
         // The question itself always goes out.
         assert_eq!(trim_to_budget(&messages, 50, 100), [9]);
+    }
+
+    #[test]
+    fn long_texts_are_cut_where_it_hurts_least() {
+        let paragraph = "One sentence here. Another one there.\n\n";
+        let text = paragraph.repeat(20);
+        let parts = split_text(&text, 60);
+        assert!(parts.len() > 3 && parts.iter().all(|p| p.ends_with("\n\n") && estimate_tokens(p) <= 60), "{parts:?}");
+        assert_eq!(parts.concat(), text);
+        assert_eq!(split_text("a short one\n", 60), ["a short one\n"]);
+        assert_eq!(split_text("", 60), [""]);
+        // Without line breaks, without spaces, and with characters that take several bytes
+        assert!(split_text(&"Some words in a row. ".repeat(40), 50)[..3].iter().all(|p| p.ends_with(". ")));
+        for text in ["x".repeat(1000), "\u{4f60}\u{597d}\u{3002}".repeat(300), "\u{1f600}".repeat(99)] {
+            let parts = split_text(&text, 50);
+            assert!(parts.len() > 1 && parts.iter().all(|p| !p.is_empty() && estimate_tokens(p) <= 50));
+            assert_eq!(parts.concat(), text);
+        }
     }
 
     #[test]

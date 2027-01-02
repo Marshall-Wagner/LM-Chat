@@ -349,6 +349,8 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .form-row label { width: 90px; color: var(--muted); font-size: 13px; }
 .form-row input, .form-row select { flex: 1; min-width: 160px; }
 
+.form-row input[type="color"] { flex: 0 0 52px; min-width: 0; height: 36px; padding: 4px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; cursor: pointer; }
+
 .form-row.price input { flex: 0 1 320px; }
 .card h4 { margin: 18px 0 8px; font-size: 13px; }
 .hint { flex: 1; min-width: 200px; font-size: 12px; color: var(--muted); }
@@ -425,6 +427,13 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .import-choices label { display: flex; align-items: center; gap: 8px; }
 .modal p.hint { margin: 0 0 12px; }
 .modal-buttons .hint { align-self: center; }
+
+/* Backups and syncing */
+.code-groups { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 4px 0 12px; font-size: 18px; user-select: text; }
+.card .check { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.qr { width: 220px; height: 220px; padding: 12px; border-radius: 10px; background: #fff; flex-shrink: 0; }
+.pairing { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; margin-bottom: 12px; }
+.pairing ol { flex: 1; min-width: 240px; margin: 0; padding-left: 20px; line-height: 1.6; }
 
 /* Translate */
 .main[hidden] { display: none; }
@@ -551,6 +560,21 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
   background: var(--danger); color: #fff; border: none;
   width: 18px; height: 18px; border-radius: 50%; font-size: 10px; padding: 0; line-height: 18px;
 }
+
+.thumb.doc {
+  display: flex; flex-direction: column; gap: 4px; max-width: 320px; padding: 8px 12px;
+  font-size: 12px; color: var(--muted); background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px;
+}
+.thumb.doc strong { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thumb.doc label { display: flex; align-items: center; gap: 6px; }
+.thumb.doc input { width: 90px; padding: 2px 6px; font-size: 12px; }
+.thumb.doc input[aria-invalid="true"] { border-color: var(--danger); }
+.thumb.doc .problem { color: var(--warn); }
+
+.document { margin-bottom: 8px; padding: 6px 10px; font-size: 13px; background: rgb(0 0 0 / 0.2); border-radius: 6px; }
+.document:last-child { margin-bottom: 0; }
+.document summary { cursor: pointer; }
+.document div { max-height: 320px; margin-top: 8px; overflow-y: auto; }
 
 .preset-chips { display: flex; gap: 6px; flex-wrap: wrap; }
 .chip {

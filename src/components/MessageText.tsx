@@ -1,4 +1,5 @@
-import { Fragment, ReactNode, memo } from 'react';
+import { Fragment, ReactNode, memo, useState } from 'react';
+import { splitDocuments } from '../lib/documents';
 import { Block, INLINE, Style, endOfAddress, isWebAddress, splitBlocks } from '../lib/markdown';
 
 interface Props {
@@ -8,8 +9,28 @@ interface Props {
   agent?: boolean;
 }
 
-/** Shows the text of a message, with its attached images and formatting. */
+/** Shows the text of a message, with what is attached to it and formatting. */
 export default memo(function MessageText({ content, style, agent = false }: Props) {
+  if (style !== 'typed') return showWithImages(content, style, agent);
+  return splitDocuments(content).map((part, i) =>
+    typeof part === 'string' ? <Fragment key={i}>{showWithImages(part, style, agent)}</Fragment> : <Document key={i} {...part} />
+  );
+});
+
+/** A file that was sent. Its text is what the model got. */
+function Document({ name, pages, text }: { name: string; pages: string; text: string }) {
+  const [isOpen, setOpen] = useState(false);
+  return (
+    <details className="document" onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary title="Show the text that the model got">
+        <strong>{name}</strong> {pages}
+      </summary>
+      {isOpen && <div>{text}</div>}
+    </details>
+  );
+}
+
+function showWithImages(content: string, style: Style, agent: boolean): ReactNode {
   return content.split(/(!\[image \d+\]\(data:image\/[^)]+\))/g).map((part, i) => {
     const m = part.match(/^!\[image \d+\]\((data:image\/[^)]+)\)$/);
     if (m) {
@@ -17,7 +38,7 @@ export default memo(function MessageText({ content, style, agent = false }: Prop
     }
     return <Fragment key={i}>{show(part, style, agent)}</Fragment>;
   });
-});
+}
 
 /** Quotes and lists inside each other. Past this the text is shown as it is. */
 const MAX_DEPTH = 10;

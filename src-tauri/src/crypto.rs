@@ -17,7 +17,7 @@ use aes_gcm::{
 };
 use argon2::Argon2;
 use hkdf::Hkdf;
-use rand::RngCore;
+use rand::{Rng, RngCore};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -43,7 +43,8 @@ pub fn derive_key(passphrase: &str, salt: &[u8]) -> Zeroizing<[u8; 32]> {
     out
 }
 
-fn expand(raw: &[u8; 32], info: &[u8]) -> [u8; 32] {
+/// Make a key for one purpose out of a secret.
+pub fn expand(raw: &[u8], info: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     Hkdf::<Sha256>::new(None, raw).expand(info, &mut out).expect("hkdf expand failed");
     out
@@ -51,6 +52,7 @@ fn expand(raw: &[u8; 32], info: &[u8]) -> [u8; 32] {
 
 const KEY_INFO: &[u8] = b"lmchat-encryption-key-v1";
 const VERIFIER_INFO: &[u8] = b"lmchat-verifier-v2";
+const BACKUP_INFO: &[u8] = b"lmchat-backup-key-v1";
 
 /// Everything derived from a passphrase and salt.
 pub struct VaultKeys {
@@ -71,7 +73,7 @@ pub enum Verified {
 impl VaultKeys {
     pub fn derive(passphrase: &str, salt: &[u8]) -> Self {
         let raw = derive_key(passphrase, salt);
-        Self { crypto: Crypto::new(expand(&raw, KEY_INFO)), verifier: expand(&raw, VERIFIER_INFO), raw }
+        Self { crypto: Crypto::new(expand(&*raw, KEY_INFO)), verifier: expand(&*raw, VERIFIER_INFO), raw }
     }
 
     /// Constant-time check against the stored verifier. None = wrong passphrase.
@@ -90,6 +92,19 @@ pub fn new_salt() -> [u8; SALT_LEN] {
     let mut s = [0u8; SALT_LEN];
     rand::thread_rng().fill_bytes(&mut s);
     s
+}
+
+/// A new code for backups: 30 digits, about as hard to guess as a 100-bit key.
+pub fn new_code() -> String {
+    let mut rng = rand::thread_rng();
+    (0..CODE_LEN).map(|_| char::from(b'0' + rng.gen_range(0..10))).collect()
+}
+
+pub const CODE_LEN: usize = 30;
+
+/// The key for one backup file. Every file has its own salt and so its own key.
+pub fn backup_key(code: &str, salt: &[u8]) -> Crypto {
+    Crypto::new(expand(&*derive_key(code, salt), BACKUP_INFO))
 }
 
 /// The key is wiped from memory when this is dropped.
@@ -132,6 +147,24 @@ impl Crypto {
             .map_err(|e| e.to_string())?;
         String::from_utf8(pt).map_err(|e| e.to_string())
     }
+
+    /// Encrypt one block of a file whose key is used for nothing else. Its number is the nonce,
+    /// so blocks can't change places, and the last one is marked, so none can be missing.
+    pub fn seal(&self, number: u64, last: bool, block: &[u8]) -> Result<Vec<u8>, String> {
+        self.cipher().encrypt(&block_nonce(number, last), block).map_err(|e| e.to_string())
+    }
+
+    /// None if it was changed or the key is wrong.
+    pub fn unseal(&self, number: u64, last: bool, block: &[u8]) -> Option<Vec<u8>> {
+        self.cipher().decrypt(&block_nonce(number, last), block).ok()
+    }
+}
+
+fn block_nonce(number: u64, last: bool) -> Nonce<aes_gcm::aead::consts::U12> {
+    let mut nonce = [0u8; NONCE_LEN];
+    nonce[3] = last.into();
+    nonce[4..].copy_from_slice(&number.to_be_bytes());
+    nonce.into()
 }
 
 pub fn hex(bytes: &[u8]) -> String {

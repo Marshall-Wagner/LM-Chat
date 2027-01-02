@@ -27,12 +27,65 @@ class Database(context: Context, name: String?) : SQLiteOpenHelper(
 
     override fun onCreate(db: SQLiteDatabase) {
         for (table in TABLES) db.execSQL(table)
+        addIds(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    /** Android does this in a transaction. */
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) addIds(db)
+    }
 
     companion object {
-        private const val VERSION = 1
+        private const val VERSION = 2
+
+        /** The time in SQL, like `System.currentTimeMillis` */
+        private const val NOW = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
+
+        /**
+         * Version 2: chats, messages and so on have an id (uid) that is the same on all devices, and for
+         * each one that is deleted the database remembers when. That is what backups and syncing go by.
+         */
+        private fun addIds(db: SQLiteDatabase) {
+            for (table in listOf("chats", "translations", "assistants")) db.execSQL("ALTER TABLE $table ADD COLUMN edited_at INTEGER NOT NULL DEFAULT 0")
+            for (table in listOf("chats", "messages", "translations", "assistants")) {
+                db.execSQL("ALTER TABLE $table ADD COLUMN uid TEXT")
+                db.execSQL("UPDATE $table SET uid = lower(hex(randomblob(16)))")
+                db.execSQL("CREATE UNIQUE INDEX ${table}_uid ON $table(uid)")
+                db.execSQL(
+                    """CREATE TRIGGER ${table}_new AFTER INSERT ON $table WHEN new.uid IS NULL BEGIN
+                        UPDATE $table SET uid = lower(hex(randomblob(16))) WHERE id = new.id;
+                    END""",
+                )
+            }
+            // Messages are sorted by time from now on, since they can come from another device. Their ids decided
+            // before, and the clock can have been wrong at times.
+            db.execSQL(
+                """UPDATE messages SET created_at =
+                    (SELECT MAX(m.created_at) FROM messages m WHERE m.chat_id = messages.chat_id AND m.id <= messages.id)""",
+            )
+            // The code for backups, and the keys of paired computers
+            db.execSQL("CREATE TABLE secrets (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, value TEXT NOT NULL)")
+            db.execSQL("CREATE TABLE deleted (uid TEXT PRIMARY KEY, at INTEGER NOT NULL)")
+            // Later than anything this phone knows about it, even if a clock is wrong
+            val last = mapOf(
+                "chats" to "MAX(old.changed_at, old.edited_at, COALESCE((SELECT MAX(created_at) FROM messages WHERE chat_id = old.id), 0))",
+                "translations" to "MAX(old.created_at, old.edited_at)",
+                "assistants" to "old.edited_at",
+            )
+            for ((table, time) in last) {
+                db.execSQL(
+                    """CREATE TRIGGER ${table}_gone BEFORE DELETE ON $table BEGIN
+                        INSERT OR REPLACE INTO deleted (uid, at) VALUES (old.uid, MAX($NOW, $time + 1));
+                    END""",
+                )
+            }
+            // Messages that go with their chat don't count on their own.
+            db.execSQL(
+                """CREATE TRIGGER messages_gone BEFORE DELETE ON messages WHEN EXISTS (SELECT 1 FROM chats WHERE id = old.chat_id) BEGIN
+                    INSERT OR REPLACE INTO deleted (uid, at) VALUES (old.uid, MAX($NOW, old.created_at + 1));
+                END""",
+            )
+        }
 
         private val TABLES = listOf(
             """CREATE TABLE providers (

@@ -12,7 +12,7 @@ Cherry Studio doesn't encrypt chats on disk, and I wanted a similar app that doe
 
 So LM Chat can encrypt your messages with a passphrase, agents ask before each step unless you allow the safe ones, and the app checks how much context the loaded model really has.
 
-This is an early version (0.1.0), made for and tested on Windows 11. A Linux version is in the works and has hardly been tested yet. The Android app is new as well and has only been tried on one phone and on a virtual phone with Android 16 so far. No outside expert has reviewed the encryption or the safety checks yet. The screenshots show the real app with made-up chats.
+This is an early version (0.2.0), made for and tested on Windows 11. A Linux version is in the works and has hardly been tested yet. The Android app is new as well and has only been tried on one phone and on a virtual phone with Android 16 so far. No outside expert has reviewed the encryption or the safety checks yet. The screenshots show the real app with made-up chats.
 
 [What it does](#what-it-does) | [How it is built](#how-it-is-built) | [Getting started](#getting-started) | [Details](#details) | [Known limits](#known-limits)
 
@@ -38,13 +38,17 @@ Paste a screenshot and say what to change. The model picks the tools, such as cr
 
 ### Translating
 
-A separate screen translates between two languages and keeps a history.
+A separate screen translates between two languages and keeps a history. It can also take the text from a [document](#documents). Long texts are translated in parts.
 
 ![The translation screen with the history open on the right](docs/screenshots/translate.png)
 
+### Documents
+
+Attach PDF, Word, Excel, PowerPoint and CSV files to a chat or an agent task. They are read on your computer, and only their text goes to the model, so this works with small local models as well. If a file is too long for the model, LM Chat says where it ends, and you can pick the pages, slides or sheets yourself.
+
 ### On Android
 
-The Android app chats and translates with the same servers. It has assistants, pictures, a history and optional encryption, but no agents.
+The Android app chats and translates with the same servers. It has assistants, pictures, a history and optional encryption, but no agents. It can [sync](#sync-with-your-phone) with the computer.
 
 ![The list of chats, a reply with code and a table, and a translation, on a phone](docs/screenshots/android.png)
 
@@ -54,6 +58,9 @@ The Android app chats and translates with the same servers. It has assistants, p
 - Estimated costs per reply, chat and month, from a public price list ([models.dev](https://models.dev)) or prices you type in
 - Optional passphrase encryption for chats, translations, instructions and API keys, with a Lock button and a lock after some idle time
 - If you want, another provider takes over when one fails, and another model when an agent gets stuck
+- An icon in the [system tray](#system-tray) of Windows, to get to a new chat or the translator quickly
+- A title bar in the color of the app, or in one you pick under Settings (Windows 11)
+- Encrypted [backups](#backups), by hand or once a day, that work on Windows, Linux and Android
 - Import of chats and translations from [Cherry Studio 2](#import-from-cherry-studio)
 - Speed of each reply, adjustable temperature, image attachments, quoting, and a Stop button that keeps what is there so far
 
@@ -83,9 +90,19 @@ File paths come from the model too, so [folder_tools.rs](src-tauri/src/folder_to
 
 Small models like to repeat themselves. If the same step gives the same result three times, [repeats.rs](src-tauri/src/repeats.rs) stops the agent.
 
+### Sync and backups
+
+Nothing goes through a server on the internet. The phone connects to the computer over the home network with the [Noise protocol](https://noiseprotocol.org) ([sync.rs](src-tauri/src/sync.rs), [SyncChannel.java](android/app/src/main/java/com/lmchat/mobile/sync/SyncChannel.java)). The QR code for pairing has a secret in it that works once and for five minutes. With it, the phone gets a key of its own.
+
+Every chat and message has a random id, so both sides can tell each other what they have and send only what is missing. If a title or a setting was changed on both, the later change wins. What you delete on one side is deleted on the other, unless the chat went on there ([exchange.rs](src-tauri/src/exchange.rs)).
+
+A backup consists of the same records, encrypted in blocks with AES-256-GCM ([sealed.rs](src-tauri/src/sealed.rs)). Files that were changed or cut off are noticed.
+
 ### The window
 
 Replies can contain anything, so [markdown.ts](src/lib/markdown.ts) turns them into React elements and never into HTML. And because overlay programs can crash the web view, [recovery.rs](src-tauri/src/recovery.rs) brings the window back when that happens.
+
+Attached files are read in the window too, because there a damaged or malicious one can do no more than a web page could. [pdf.js](https://mozilla.github.io/pdf.js/) reads PDFs, and [office.ts](src/lib/office.ts) the XML files that Word, Excel and PowerPoint files consist of. Macros and scripts never run.
 
 ### The Android app
 
@@ -112,6 +129,8 @@ In the project folder:
 npm install
 npm run tauri dev
 ```
+
+If LM Chat is already running, also in the system tray, quit it first. Otherwise the running one opens instead.
 
 Then add a server under Settings. Common ones can be picked from a list. Online ones need an API key.
 
@@ -152,7 +171,7 @@ For a signed release, put `storeFile`, `storePassword`, `keyAlias` and `keyPassw
 
 ## Details
 
-This part is about the desktop app.
+This part is mostly about the desktop app.
 
 ### Safe steps
 
@@ -194,6 +213,38 @@ Type `/` in an agent task to see them. What you type after the name is passed on
 
 "+ New command" in the list adds your own.
 
+### Documents
+
+| Files | What the model gets |
+| --- | --- |
+| PDF | The text of each page. If there is hardly any, it is probably a scan. Then a model that can see images gets pictures of the first 8 pages, but agents don't |
+| Word (.docx, .docm) | Text, tables, footnotes and text boxes. Not headers, comments, pictures, or numbers that Word adds to lists and headings by itself |
+| Excel (.xlsx, .xlsm) | The values of all sheets, with dates and percentages as such. Not charts and pictures |
+| PowerPoint (.pptx, .pptm) | Text, tables and speaker notes. Not charts, diagrams and pictures |
+| CSV | All of it |
+
+Files with a password and the formats from before Office 2007 (.doc, .xls, .ppt) can't be read. Save them again as one of the above.
+
+The text becomes part of your message, so it is encrypted, backed up and synced like the rest of the chat. Documents get up to two thirds of the room in a chat, so that there is some left for your questions. The translator gives you the translated text, not a file with the original layout.
+
+### Backups
+
+A backup has your chats, agent tasks, translations, assistants, agents and commands in it, and the addresses of your servers. API keys and other settings are not. It is encrypted with a code of 30 digits, which LM Chat shows you once you set up backups. Write it down somewhere else: nobody can open a backup without it.
+
+Automatic backups are made once a day while LM Chat is open and not locked, if something has changed. The newest 5 are kept. Importing adds what is missing, also chats you have deleted since, and doesn't overwrite anything newer.
+
+### Sync with your phone
+
+On the computer, turn on "Sync with your phone" in the settings and click "Pair a phone". On the phone, open "Sync with a computer" in the settings and scan the picture, or type the code next to it. Windows may ask whether LM Chat may use the network. It has to for this.
+
+Both have to be in the same home network, and LM Chat has to be open on the computer. Chats, translations and your own assistants are synced. Agents, servers, API keys and settings are not.
+
+### System tray
+
+On Windows, closing the window only hides it. LM Chat keeps running with an icon next to the clock, so replies, syncing and automatic backups go on. Click the icon to open the window again. Right-click it for a new chat, the translator, or to quit. If you would rather quit by closing the window, turn this off in Settings.
+
+Closing the window doesn't lock LM Chat, but the lock after some idle time works while it is hidden too.
+
 ### Import from Cherry Studio
 
 LM Chat asks once whether to import if it finds Cherry Studio 2 on the computer. You can do it later, or again, under Settings.
@@ -215,7 +266,8 @@ LM Chat has no account and no usage tracking. It connects to the servers you add
 ## Known limits
 
 - The Linux version is new and little tested
-- The Android app has no agents, no fallback and no cost estimates, and can't take over chats from the desktop app
+- The Android app has no agents, no fallback and no cost estimates, and can't attach documents. It shows the ones in synced chats
+- Syncing is new and has only been tried with one phone. If the QR scanner doesn't work, type the code instead
 - File changes made by an agent can't be undone in the app, so use it in a folder with version control
 - A command you allow can reach files outside the folder. Read it before you allow it
 - Long chats lose their oldest messages. There is no summary of them

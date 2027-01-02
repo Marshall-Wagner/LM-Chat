@@ -109,14 +109,30 @@ impl Store {
         }
     }
 
+    /// Everything that was stored with `enc_key`.
+    fn stored_keys(&self) -> Result<Vec<String>, String> {
+        let secrets = self.db.list_secrets()?.into_iter().map(|(_, value)| value);
+        Ok(self.db.list_providers()?.into_iter().map(|p| p.api_key_enc).chain(secrets).collect())
+    }
+
     /// Whether the keyring of the system is needed to read the saved API keys.
     pub fn reads_keyring(&self) -> Result<bool, String> {
-        Ok(self.db.list_providers()?.iter().any(|p| keychain::is_protected(&p.api_key_enc)))
+        Ok(self.stored_keys()?.iter().any(|key| keychain::is_protected(key)))
     }
 
     /// Whether `protect_keys` has something to do.
     pub fn has_plain_keys(&self) -> Result<bool, String> {
-        Ok(matches!(self.key, Key::Off) && self.db.list_providers()?.iter().any(|p| self.key_protection(&p.api_key_enc) == "plain"))
+        Ok(matches!(self.key, Key::Off) && self.stored_keys()?.iter().any(|key| self.key_protection(key) == "plain"))
+    }
+
+    /// The code for backups, or what belongs to a paired phone. None if there is no such secret.
+    pub fn secret(&self, name: &str) -> Result<Option<String>, String> {
+        let found = self.db.list_secrets()?.into_iter().find(|(n, _)| n == name);
+        found.map(|(_, stored)| self.dec_key(&stored).map_err(|e| e.replace("saved API key", "saved code"))).transpose()
+    }
+
+    pub fn save_secret(&self, name: &str, value: &str) -> Result<(), String> {
+        self.db.save_secret(name, &self.enc_key(value)?)
     }
 
     /// Protect the API keys that earlier versions saved as plain text.
@@ -132,6 +148,13 @@ impl Store {
             let value = keychain::protect(&p.api_key_enc);
             if keychain::is_protected(&value) {
                 self.db.update_provider(p.id, &p.name, &p.base_url, &value, &p.kind)?;
+                changed = true;
+            }
+        }
+        for (name, stored) in self.db.list_secrets()? {
+            let value = if self.key_protection(&stored) == "plain" { keychain::protect(&stored) } else { continue };
+            if keychain::is_protected(&value) {
+                self.db.save_secret(&name, &value)?;
                 changed = true;
             }
         }
@@ -263,11 +286,13 @@ mod tests {
             s.db.add_message(1, "user", t).unwrap();
         }
         s.db.add_translation("", "English", "hola", "hello").unwrap();
+        s.db.save_secret("code", "12345 67890").unwrap();
         s
     }
 
     fn assert_readable(s: &Store) {
         assert_eq!(s.dec_key(&s.db.list_providers().unwrap()[0].api_key_enc).unwrap(), "sk-key");
+        assert_eq!((s.secret("code"), s.secret("other")), (Ok(Some("12345 67890".into())), Ok(None)));
         let persona = &s.db.list_personas().unwrap()[0];
         assert_eq!((s.dec(&persona.system_prompt).unwrap().as_str(), persona.tools.len()), ("persona prompt", 2));
         assert_eq!(s.dec(&s.db.list_conversations().unwrap()[0].system_prompt).unwrap(), "chat prompt");
@@ -282,6 +307,7 @@ mod tests {
         assert!(s.db.list_translations().unwrap().iter().all(|t| crypto::looks_encrypted(&t.source) && crypto::looks_encrypted(&t.result)));
         assert!(s.db.list_messages(1).unwrap().iter().all(|m| crypto::looks_encrypted(&m.content_enc)));
         assert!(crypto::looks_encrypted(&s.db.list_providers().unwrap()[0].api_key_enc));
+        assert!(crypto::looks_encrypted(&s.db.list_secrets().unwrap()[0].1));
         assert!(crypto::looks_encrypted(&s.db.list_personas().unwrap()[0].system_prompt));
         assert!(crypto::looks_encrypted(&s.db.list_conversations().unwrap()[0].system_prompt));
     }
@@ -366,6 +392,7 @@ mod tests {
         drop(s);
         let bytes = std::fs::read(tmp.path()).unwrap();
         assert_eq!(bytes.windows(6).any(|w| w == b"sk-key"), !protected);
+        assert_eq!(bytes.windows(11).any(|w| w == b"12345 67890"), !protected);
     }
 
     #[cfg(windows)]

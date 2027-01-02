@@ -25,11 +25,13 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         app.autoLock.returned()
+        app.visible.value = true
         ReplyService.stop(this)
     }
 
     override fun onStop() {
         super.onStop()
+        app.visible.value = false
         if (isChangingConfigurations) return
         if (app.isBusy()) ReplyService.start(this)
         app.autoLock.left()

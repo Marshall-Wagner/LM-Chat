@@ -11,17 +11,21 @@ import {
   providerApiKey,
 } from '../lib/api';
 import { SERVICES } from '../lib/services';
+import BackupCard from './BackupCard';
 import CherryImport from './CherryImport';
 import CostsCard, { PriceFor } from './CostsCard';
 import FallbackModelCard from './FallbackModelCard';
 import SecurityCard from './SecurityCard';
+import SyncCard from './SyncCard';
+import TitleBarCard from './TitleBarCard';
+import TrayCard from './TrayCard';
 
 interface Props {
   providers: ProviderRow[];
   refreshProviders: () => Promise<void>;
   /** Set when the user came here to look at a price. */
   priceFor: PriceFor | null;
-  /** After chats or translations were imported */
+  /** After chats and so on were added from elsewhere */
   onImported: () => void;
   encrypted: boolean;
   onEncryption: () => Promise<void>;
@@ -322,6 +326,14 @@ export default function SettingsView({
 
       {providers.length > 0 && <FallbackModelCard providers={providers} onToast={onToast} />}
       <CostsCard key={priceFor ? `${priceFor.providerId} ${priceFor.model}` : ''} providers={providers} initial={priceFor} onToast={onToast} />
+      <BackupCard onImported={onImported} onToast={onToast} />
+      <SyncCard onToast={onToast} />
+      {navigator.userAgent.includes('Windows') && (
+        <>
+          <TitleBarCard onToast={onToast} />
+          <TrayCard encrypted={encrypted} onToast={onToast} />
+        </>
+      )}
       <CherryImport onImported={onImported} onToast={onToast} />
 
       <SecurityCard

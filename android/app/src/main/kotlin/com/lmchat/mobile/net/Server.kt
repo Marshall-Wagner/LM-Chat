@@ -1,13 +1,13 @@
 package com.lmchat.mobile.net
 
 import com.lmchat.mobile.data.Connection
+import com.lmchat.mobile.data.PicturesInText
 import com.lmchat.mobile.data.Problem
 import java.io.IOException
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
-import java.util.Base64
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 import kotlinx.coroutines.CoroutineStart
@@ -209,8 +209,7 @@ class Server {
             val parts = JSONArray()
             if (turn.text.isNotEmpty()) parts.put(JSONObject().put("type", "text").put("text", turn.text))
             for (image in turn.images) {
-                val address = "data:image/jpeg;base64," + Base64.getEncoder().encodeToString(image)
-                parts.put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", address)))
+                parts.put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", PicturesInText.address(image))))
             }
             return message.put("content", parts)
         }

@@ -1,10 +1,13 @@
 package com.lmchat.mobile
 
+import android.database.sqlite.SQLiteDatabase
 import androidx.test.platform.app.InstrumentationRegistry
 import com.lmchat.mobile.data.Chat
 import com.lmchat.mobile.data.Problem
 import com.lmchat.mobile.data.Store
 import com.lmchat.mobile.data.Vault
+import com.lmchat.mobile.data.isUid
+import com.lmchat.mobile.data.rows
 import java.io.File
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -19,6 +22,25 @@ import org.junit.Test
 
 private const val FIRST = "violet harbor clock sandwich"
 private const val SECOND = "seven quiet trains at noon"
+
+/** The tables as version 0.1.0 of the app made them, with something in each */
+private val FIRST_VERSION = listOf(
+    "CREATE TABLE providers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, address TEXT NOT NULL, api_key TEXT NOT NULL)",
+    "CREATE TABLE assistants (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, prompt TEXT NOT NULL)",
+    "CREATE TABLE chats (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, prompt TEXT NOT NULL, provider_id INTEGER, model TEXT, temperature REAL NOT NULL, context_size INTEGER, changed_at INTEGER NOT NULL)",
+    "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE, from_user INTEGER NOT NULL, text TEXT NOT NULL, tokens INTEGER, speed REAL, created_at INTEGER NOT NULL)",
+    "CREATE INDEX messages_of_chat ON messages(chat_id)",
+    "CREATE TABLE images (id INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE, data BLOB NOT NULL)",
+    "CREATE INDEX images_of_message ON images(message_id)",
+    "CREATE TABLE translations (id INTEGER PRIMARY KEY AUTOINCREMENT, from_language TEXT NOT NULL, to_language TEXT NOT NULL, source TEXT NOT NULL, result TEXT NOT NULL, created_at INTEGER NOT NULL)",
+    "CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    "CREATE TABLE vault (id INTEGER PRIMARY KEY CHECK (id = 1), salt BLOB NOT NULL, verifier BLOB NOT NULL)",
+    "INSERT INTO assistants VALUES (1, 'Guide', 'Be brief.')",
+    "INSERT INTO chats VALUES (4, 'Old chat', '', NULL, 'small', 0.7, NULL, 5000)",
+    "INSERT INTO messages VALUES (7, 4, 1, 'one', NULL, NULL, 4000), (8, 4, 0, 'two', 3, 2.5, 5000), (9, 4, 1, 'three', NULL, NULL, 1000)",
+    "INSERT INTO images VALUES (2, 7, x'0102')",
+    "INSERT INTO translations VALUES (3, 'German', 'English', 'Hallo', 'Hello', 2000)",
+)
 
 class StoreTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -159,6 +181,49 @@ class StoreTest {
         assertEquals("b" to "old", store.providers().single().name to store.connection(id).key)
         store.saveProvider(id, "b", "https://b.example", "")
         assertEquals(false to "", store.providers().single().hasKey to store.connection(id).key)
+    }
+
+    /** The first version had no ids, and nothing that remembers deletions. */
+    @Test
+    fun aDatabaseOfTheFirstVersionGoesOn() = runBlocking {
+        store.close()
+        val old = SQLiteDatabase.openOrCreateDatabase(file, null)
+        for (sql in FIRST_VERSION) old.execSQL(sql)
+        old.version = 1
+        old.close()
+        restart()
+        val chat = store.chats().single()
+        assertEquals("Old chat" to "small", chat.title to chat.model)
+        // The clock went back between the second and the third message.
+        assertEquals(listOf("one", "two", "three"), store.messages(chat.id).map { it.text })
+        store.addMessage(chat.id, fromUser = true, "four")
+        assertEquals("four", store.messages(chat.id).last().text)
+        assertArrayEquals(byteArrayOf(1, 2), store.image(store.messages(chat.id).first().images.single()))
+        assertEquals("Hallo", store.translations().single().source)
+        assertEquals("Guide", store.assistants().single().name)
+        val uids = store.read { db -> listOf("chats", "messages", "translations", "assistants").flatMap { table -> db.rows("SELECT uid FROM $table") { it.getString(0) } } }
+        assertEquals(7, uids.toSet().size)
+        assertTrue(uids.all(::isUid))
+    }
+
+    @Test
+    fun secretsAreProtectedLikeApiKeys() = runBlocking {
+        store.saveSecret("backup_code", "first")
+        store.saveSecret("backup_code", "1234567890")
+        suspend fun check() {
+            assertEquals(mapOf("backup_code" to "1234567890"), store.secrets())
+            assertTrue(!isInFile("1234567890".toByteArray()))
+        }
+        check()
+        store.encrypt(FIRST)
+        check()
+        store.lock()
+        assertEquals("LM Chat is locked.", problem { store.secrets() })
+        store.unlock(FIRST)
+        store.stopEncrypting(FIRST)
+        check()
+        store.deleteSecret("backup_code")
+        assertEquals(emptyMap<String, String>(), store.secrets())
     }
 
     @Test

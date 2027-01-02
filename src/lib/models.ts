@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { ModelInfo, ProviderRow, fetchModels, providerApiKey } from './api';
+import { ModelInfo, ProviderRow, detectContextSize, fetchModels, getSetting, providerApiKey } from './api';
+
+/** Size of a model's context window in tokens, and whether the user typed it in. */
+export async function contextOf(model: string, info?: ModelInfo) {
+  const own = parseInt((await getSetting(`ctx_override:${model}`)) || '0', 10);
+  return own > 0 ? { size: own, own: true } : { size: await detectContextSize(model, info?.context_length), own: false };
+}
 
 /**
  * The models a provider offers. Without a provider the last list is kept. They are looked

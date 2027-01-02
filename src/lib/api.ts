@@ -262,6 +262,18 @@ export const getSetting = (key: string) => invoke<string | null>('get_setting', 
 export const setSetting = (key: string, value: string) =>
   invoke<void>('set_setting', { key, value });
 
+// The window, on Windows
+
+/** A color such as "#1b2a4e", "windows", or nothing for the color of LM Chat */
+export const titleBarSet = (color: string) => invoke<void>('title_bar_set', { color });
+
+// The icon next to the clock, on Windows
+
+export const traySetOn = (on: boolean) => invoke<void>('tray_set_on', { on });
+/** When something was picked in its menu that the window has to do */
+export const onTray = (cb: (place: 'chat' | 'translate') => void): Promise<UnlistenFn> =>
+  listen<'chat' | 'translate'>('tray', (ev) => cb(ev.payload));
+
 export interface ChatRequestPayload {
   providerId: number;
   model: string;
@@ -311,12 +323,18 @@ export interface Translated {
   text: string;
   tokens_per_sec: number | null;
   cost: number | null;
-  /** The new history entry; null if the user stopped it. */
+  /** The new history entry; null if the translation is not complete. */
   saved: TranslationRow | null;
+  /** Why only the beginning of a long text is there */
+  problem: string | null;
 }
 
-export const translate = (req: { providerId: number; model: string; prompt: string; from: string; to: string; text: string }) =>
+export const translate = (req: { providerId: number; model: string; prompt: string; from: string; to: string; text: string; contextSize: number }) =>
   invoke<Translated>('translate', { req });
+
+/** Long texts are translated in parts. `done` is the translation of the ones before. */
+export const onTranslationPart = (cb: (e: { part: number; parts: number; done: string }) => void): Promise<UnlistenFn> =>
+  listen<{ part: number; parts: number; done: string }>('translation-part', (ev) => cb(ev.payload));
 
 /** Newest first. */
 export const listTranslations = () => invoke<TranslationRow[]>('list_translations');
@@ -401,3 +419,79 @@ export const vaultChange = (oldPassphrase: string, newPassphrase: string) =>
   invoke<void>('vault_change', { oldPassphrase, newPassphrase });
 
 export const vaultDisable = (passphrase: string) => invoke<void>('vault_disable', { passphrase });
+
+// Backups
+
+/** What was new, or what is in a backup */
+export interface Counts {
+  chats: number;
+  messages: number;
+  translations: number;
+  personas: number;
+  servers: number;
+  deleted: number;
+  /** Could not be decrypted and was left out */
+  unreadable: number;
+}
+
+export interface BackupStatus {
+  /** Whether there is a code */
+  ready: boolean;
+  auto: boolean;
+  folder: string | null;
+  last: number | null;
+  /** Why the last automatic one failed */
+  problem: string | null;
+}
+
+export interface BackupSummary {
+  created_at: number;
+  device: string;
+  counts: Counts;
+}
+
+export const backupStatus = () => invoke<BackupStatus>('backup_status');
+/** Only counts once it is saved. */
+export const backupNewCode = () => invoke<string>('backup_new_code');
+export const backupSaveCode = (code: string) => invoke<void>('backup_save_code', { code });
+export const backupCode = () => invoke<string | null>('backup_code');
+/** False if the user cancels. */
+export const backupChooseFolder = () => invoke<boolean>('backup_choose_folder');
+/** Turning them on makes the first one. */
+export const backupSetAuto = (on: boolean) => invoke<boolean>('backup_set_auto', { on });
+export const backupNow = () => invoke<boolean>('backup_now');
+/** Null if the user cancels. */
+export const backupExport = () => invoke<{ path: string; counts: Counts } | null>('backup_export');
+export const backupChooseFile = () => invoke<string | null>('backup_choose_file');
+/** Null if the code of this computer doesn't fit and the user has to enter another one. */
+export const backupLook = (path: string, code?: string) => invoke<BackupSummary | null>('backup_look', { path, code });
+export const backupImport = (path: string, code?: string) => invoke<Counts>('backup_import', { path, code });
+/** After an automatic backup, or when one failed */
+export const onBackup = (cb: (e: { problem?: string }) => void): Promise<UnlistenFn> =>
+  listen<{ problem?: string }>('backup', (ev) => cb(ev.payload));
+
+// Syncing with the Android app
+
+export interface SyncStatus {
+  on: boolean;
+  phones: { id: string; name: string; last: number | null }[];
+}
+
+export interface PairingCode {
+  /** To type */
+  code: string;
+  /** To scan: the dark squares as an SVG path, and how many there are in a row */
+  path: string;
+  size: number;
+  minutes: number;
+}
+
+export const syncStatus = () => invoke<SyncStatus>('sync_status');
+export const syncSetOn = (on: boolean) => invoke<void>('sync_set_on', { on });
+export const syncPair = () => invoke<PairingCode>('sync_pair');
+export const syncStopPairing = () => invoke<void>('sync_stop_pairing');
+export const syncForget = (id: string) => invoke<void>('sync_forget', { id });
+export const onPaired = (cb: (e: { device: string }) => void): Promise<UnlistenFn> =>
+  listen<{ device: string }>('paired', (ev) => cb(ev.payload));
+export const onSynced = (cb: (e: { device: string; counts: Counts }) => void): Promise<UnlistenFn> =>
+  listen<{ device: string; counts: Counts }>('synced', (ev) => cb(ev.payload));

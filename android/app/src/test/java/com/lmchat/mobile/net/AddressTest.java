@@ -48,6 +48,28 @@ public class AddressTest {
     }
 
     @Test
+    public void theSameServerUnderTwoNames() {
+        String[][] same = {
+            {"http://192.168.1.20:1234", "http://192.168.1.20:1234/v1/"},
+            {"http://localhost:1234/v1", "http://192.168.1.20:1234"},
+            {"https://API.example.com/v1", "https://api.example.com:443"},
+        };
+        for (String[] pair : same) {
+            assertTrue(pair[0], Address.isSameServer(pair[0], pair[1]) && Address.isSameServer(pair[1], pair[0]));
+        }
+        String[][] different = {
+            {"http://192.168.1.20:1234", "http://192.168.1.21:1234"},
+            {"http://localhost:1234", "http://192.168.1.20:11434"},
+            {"http://localhost:1234", "http://api.example.com:1234"},
+            {"https://api.example.com/v1", "http://api.example.com/v1"},
+            {"https://api.example.com/v1", "https://api.example.com/other/v1"},
+        };
+        for (String[] pair : different) {
+            assertFalse(pair[0], Address.isSameServer(pair[0], pair[1]));
+        }
+    }
+
+    @Test
     public void incompleteAddressesAreExplained() {
         for (String bad : new String[] {"", "192.168.1.20:1234", "ftp://x", "http://", "http:// pc", "https:///v1"}) {
             assertNotNull(bad, Address.problem(bad));

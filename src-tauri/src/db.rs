@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 pub struct Db {
-    conn: Connection,
+    /// For this file, and for `exchange`, which reads and adds whole chats.
+    pub(crate) conn: Connection,
 }
 
 /// Not serializable, so that the API key can't end up in the window by accident.
@@ -97,21 +98,78 @@ pub struct VaultRow {
 }
 
 /// (table, column) pairs that are encrypted when the vault is enabled.
-const SENSITIVE: [(&str, &str); 6] = [
+const SENSITIVE: [(&str, &str); 7] = [
     ("providers", "api_key_enc"),
     ("conversations", "system_prompt_enc"),
     ("messages", "content_enc"),
     ("personas", "system_prompt_enc"),
     ("translations", "source_enc"),
     ("translations", "result_enc"),
+    ("secrets", "value_enc"),
 ];
+
+/// The time of a new message, ?4, unless the chat ?1 has a later one from a device whose clock is fast.
+const NEXT_TIME: &str = "MAX(?4, COALESCE((SELECT MAX(created_at) + 1 FROM messages WHERE conversation_id=?1), 0))";
+
+/// Tables whose values the system protects while the vault is off.
+fn has_keys(table: &str) -> bool {
+    ["providers", "secrets"].contains(&table)
+}
+
+/// The time in SQL, like `now_ms`.
+const NOW: &str = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
+
+/// Chats, messages and so on have an id that is the same on all devices, and for each one that
+/// is deleted the database remembers when. That is what backups and syncing go by.
+fn track_changes(conn: &Connection) -> rusqlite::Result<()> {
+    for table in ["conversations", "messages", "translations", "personas"] {
+        conn.execute_batch(&format!(
+            "UPDATE {table} SET uid = lower(hex(randomblob(16))) WHERE uid IS NULL;
+             CREATE UNIQUE INDEX IF NOT EXISTS {table}_uid ON {table}(uid);
+             CREATE TRIGGER IF NOT EXISTS {table}_new AFTER INSERT ON {table} WHEN new.uid IS NULL BEGIN
+                 UPDATE {table} SET uid = lower(hex(randomblob(16))) WHERE id = new.id;
+             END;"
+        ))?;
+    }
+    // Later than anything this device knows about the chat, even if a clock is wrong.
+    let messages = "(SELECT MAX(created_at) FROM messages WHERE conversation_id = old.id)";
+    for (table, last) in [
+        ("conversations", format!("MAX(old.created_at, old.edited_at, COALESCE({messages}, 0))")),
+        ("translations", "MAX(old.created_at, old.edited_at)".into()),
+        ("personas", "old.edited_at".into()),
+    ] {
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS {table}_gone BEFORE DELETE ON {table} BEGIN
+                 INSERT OR REPLACE INTO deleted (uid, at) VALUES (old.uid, MAX({NOW}, {last} + 1));
+             END;"
+        ))?;
+    }
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS messages_of_conversation ON messages(conversation_id, created_at)")
+}
+
+/// Messages are sorted by time since they can come from another device. Before that, their ids
+/// decided, and the clock can have been wrong at times.
+fn sort_times(conn: &Connection) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare("SELECT id, conversation_id, created_at FROM messages ORDER BY conversation_id, id")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<Vec<(i64, i64, i64)>, _>>()?;
+    let (mut chat, mut last) = (None, 0);
+    for (id, conversation_id, created_at) in rows {
+        if chat != Some(conversation_id) {
+            (chat, last) = (Some(conversation_id), created_at);
+        } else if created_at < last {
+            conn.execute("UPDATE messages SET created_at=?1 WHERE id=?2", params![last, id])?;
+        }
+        last = last.max(created_at);
+    }
+    Ok(())
+}
 
 impl Db {
     pub fn open(path: &std::path::Path) -> Result<Self, String> {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let conn = Connection::open(path).map_err(|e| e.to_string())?;
+        let mut conn = Connection::open(path).map_err(|e| e.to_string())?;
         // Overwrite deleted and replaced values instead of leaving them readable
         // in unused parts of the file.
         conn.pragma_update(None, "secure_delete", true).map_err(|e| e.to_string())?;
@@ -169,10 +227,23 @@ impl Db {
                 salt BLOB NOT NULL DEFAULT x'',
                 verifier BLOB NOT NULL DEFAULT x''
             );
+            -- The code for backups, and the keys of paired phones
+            CREATE TABLE IF NOT EXISTS secrets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                value_enc TEXT NOT NULL
+            );
+            -- What was deleted, and when
+            CREATE TABLE IF NOT EXISTS deleted (
+                uid TEXT PRIMARY KEY,
+                at INTEGER NOT NULL
+            );
             "#,
         )
         .map_err(|e| e.to_string())?;
         // Columns added after the first version.
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut has_ids = true;
         for (table, column, kind) in [
             ("messages", "tokens", "INTEGER"),
             ("messages", "tokens_per_sec", "REAL"),
@@ -185,8 +256,15 @@ impl Db {
             ("conversations", "plan_provider_id", "INTEGER"),
             ("conversations", "plan_model", "TEXT"),
             ("messages", "stage", "TEXT"),
+            ("conversations", "uid", "TEXT"),
+            ("conversations", "edited_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("messages", "uid", "TEXT"),
+            ("translations", "uid", "TEXT"),
+            ("translations", "edited_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("personas", "uid", "TEXT"),
+            ("personas", "edited_at", "INTEGER NOT NULL DEFAULT 0"),
         ] {
-            let exists: bool = conn
+            let exists: bool = tx
                 .query_row(
                     "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
                     params![table, column],
@@ -194,10 +272,16 @@ impl Db {
                 )
                 .map_err(|e| e.to_string())?;
             if !exists {
-                conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"), [])
+                tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"), [])
                     .map_err(|e| e.to_string())?;
+                has_ids &= column != "uid";
             }
         }
+        if !has_ids {
+            sort_times(&tx).map_err(|e| e.to_string())?;
+        }
+        track_changes(&tx).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(Self { conn })
     }
 
@@ -233,7 +317,7 @@ impl Db {
         let sql_err = |e: rusqlite::Error| e.to_string();
         let tx = self.conn.transaction().map_err(sql_err)?;
         for (table, col) in SENSITIVE {
-            let api_keys = table == "providers";
+            let api_keys = has_keys(table);
             let rows: Vec<(i64, String)> = tx
                 .prepare(&format!("SELECT id, {col} FROM {table} WHERE {col} <> ''"))
                 .map_err(sql_err)?
@@ -357,7 +441,7 @@ impl Db {
         let now = now_ms();
         self.conn
             .execute(
-                "INSERT INTO conversations (title, system_prompt_enc, created_at, kind) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO conversations (title, system_prompt_enc, created_at, edited_at, kind) VALUES (?1, ?2, ?3, ?3, ?4)",
                 params![title, system_prompt_enc, now, kind],
             )
             .map_err(|e| e.to_string())?;
@@ -375,36 +459,27 @@ impl Db {
         temperature: Option<f64>,
         persona: Option<&str>,
     ) -> Result<(), String> {
-        if let Some(t) = title {
-            self.conn
-                .execute("UPDATE conversations SET title=?1 WHERE id=?2", params![t, id])
-                .map_err(|e| e.to_string())?;
+        // The server is not the same on every device, so it doesn't count as a change of the chat.
+        let set = |column: &str, value: Option<&dyn rusqlite::ToSql>| match value {
+            Some(value) => self
+                .conn
+                .execute(&format!("UPDATE conversations SET {column}=?1 WHERE id=?2 AND {column} IS NOT ?1"), params![value, id])
+                .map_err(|e| e.to_string()),
+            None => Ok(0),
+        };
+        set("provider_id", provider_id.as_ref().map(|v| v as _))?;
+        let changed = set("title", title.as_ref().map(|v| v as _))?
+            + set("system_prompt_enc", system_prompt_enc.as_ref().map(|v| v as _))?
+            + set("model", model.as_ref().map(|v| v as _))?
+            + set("persona", persona.as_ref().map(|v| v as _))?
+            + set("temperature", temperature.as_ref().map(|v| v as _))?;
+        if changed == 0 {
+            return Ok(());
         }
-        if let Some(sp) = system_prompt_enc {
-            self.conn
-                .execute("UPDATE conversations SET system_prompt_enc=?1 WHERE id=?2", params![sp, id])
-                .map_err(|e| e.to_string())?;
-        }
-        if let Some(pid) = provider_id {
-            self.conn
-                .execute("UPDATE conversations SET provider_id=?1 WHERE id=?2", params![pid, id])
-                .map_err(|e| e.to_string())?;
-        }
-        if let Some(m) = model {
-            self.conn
-                .execute("UPDATE conversations SET model=?1 WHERE id=?2", params![m, id])
-                .map_err(|e| e.to_string())?;
-        }
-        if let Some(p) = persona {
-            self.conn
-                .execute("UPDATE conversations SET persona=?1 WHERE id=?2", params![p, id])
-                .map_err(|e| e.to_string())?;
-        }
-        if let Some(temp) = temperature {
-            self.conn
-                .execute("UPDATE conversations SET temperature=?1 WHERE id=?2", params![temp, id])
-                .map_err(|e| e.to_string())?;
-        }
+        // The newest change counts when devices sync.
+        self.conn
+            .execute("UPDATE conversations SET edited_at=MAX(?1, edited_at + 1) WHERE id=?2", params![now_ms(), id])
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -435,8 +510,9 @@ impl Db {
     }
 
     pub fn delete_conversation(&self, id: i64) -> Result<(), String> {
-        self.conn.execute("DELETE FROM messages WHERE conversation_id=?1", params![id]).map_err(|e| e.to_string())?;
+        // In this order, because what remembers the deletion looks at the messages.
         self.conn.execute("DELETE FROM conversations WHERE id=?1", params![id]).map_err(|e| e.to_string())?;
+        self.conn.execute("DELETE FROM messages WHERE conversation_id=?1", params![id]).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -468,9 +544,10 @@ impl Db {
     pub fn save_persona(&self, id: Option<i64>, kind: &str, name: &str, system_prompt_enc: &str, tools: &[String]) -> Result<i64, String> {
         self.conn
             .execute(
-                "INSERT INTO personas (id, kind, name, system_prompt_enc, tools) VALUES (?1, ?2, ?3, ?4, ?5) \
-                 ON CONFLICT(id) DO UPDATE SET name=excluded.name, system_prompt_enc=excluded.system_prompt_enc, tools=excluded.tools",
-                params![id, kind, name, system_prompt_enc, tools.join(",")],
+                "INSERT INTO personas (id, kind, name, system_prompt_enc, tools, edited_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT(id) DO UPDATE SET name=excluded.name, system_prompt_enc=excluded.system_prompt_enc, tools=excluded.tools, \
+                 edited_at=MAX(excluded.edited_at, edited_at + 1)",
+                params![id, kind, name, system_prompt_enc, tools.join(","), now_ms()],
             )
             .map_err(|e| e.to_string())?;
         Ok(id.unwrap_or_else(|| self.conn.last_insert_rowid()))
@@ -484,7 +561,7 @@ impl Db {
     // Messages
 
     pub fn list_messages(&self, conversation_id: i64) -> Result<Vec<MessageRow>, String> {
-        let mut stmt = self.conn.prepare("SELECT id, conversation_id, role, content_enc, created_at, tokens, tokens_per_sec, cost, stage FROM messages WHERE conversation_id=?1 ORDER BY id").map_err(|e| e.to_string())?;
+        let mut stmt = self.conn.prepare("SELECT id, conversation_id, role, content_enc, created_at, tokens, tokens_per_sec, cost, stage FROM messages WHERE conversation_id=?1 ORDER BY created_at, id").map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![conversation_id], |r| {
                 Ok(MessageRow {
@@ -509,7 +586,7 @@ impl Db {
         let now = now_ms();
         self.conn
             .execute(
-                "INSERT INTO messages (conversation_id, role, content_enc, created_at) VALUES (?1, ?2, ?3, ?4)",
+                &format!("INSERT INTO messages (conversation_id, role, content_enc, created_at) VALUES (?1, ?2, ?3, {NEXT_TIME})"),
                 params![conversation_id, role, content_enc, now],
             )
             .map_err(|e| e.to_string())?;
@@ -528,9 +605,11 @@ impl Db {
     ) -> Result<(), String> {
         self.conn
             .execute(
-                "INSERT INTO messages (conversation_id, role, content_enc, created_at, tokens, tokens_per_sec, cost, stage) \
-                 SELECT ?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7 WHERE EXISTS (SELECT 1 FROM conversations WHERE id=?1)",
-                params![conversation_id, content_enc, now_ms(), tokens, tokens_per_sec, cost, stage],
+                &format!(
+                    "INSERT INTO messages (conversation_id, role, content_enc, created_at, tokens, tokens_per_sec, cost, stage) \
+                     SELECT ?1, 'assistant', ?2, {NEXT_TIME}, ?3, ?5, ?6, ?7 WHERE EXISTS (SELECT 1 FROM conversations WHERE id=?1)"
+                ),
+                params![conversation_id, content_enc, tokens, now_ms(), tokens_per_sec, cost, stage],
             )
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -590,6 +669,15 @@ impl Db {
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
     }
 
+    /// For a restored backup, so that the same things are not imported twice.
+    pub fn remember_imported(&self, ids: &[String]) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        for id in ids {
+            tx.execute("INSERT OR IGNORE INTO imported (id) VALUES (?1)", params![id]).map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     /// Adds all of them or, after an error, none. Skips those that were imported before.
     /// Returns how many were new.
     pub fn import_chats(&mut self, chats: &[(String, Chat)], enc: impl Fn(&str) -> Result<String, String>) -> Result<usize, String> {
@@ -606,8 +694,10 @@ impl Db {
             let mut add = tx
                 .prepare_cached("INSERT INTO messages (conversation_id, role, content_enc, created_at) VALUES (?1, ?2, ?3, ?4)")
                 .map_err(sql_err)?;
+            let mut time = 0;
             for m in &chat.messages {
-                add.execute(params![conversation_id, m.role, enc(&m.text)?, m.created_at]).map_err(sql_err)?;
+                time = m.created_at.max(time); // they are in the right order already
+                add.execute(params![conversation_id, m.role, enc(&m.text)?, time]).map_err(sql_err)?;
             }
         }
         tx.commit().map_err(sql_err)?;
@@ -632,6 +722,34 @@ impl Db {
         }
         tx.commit().map_err(sql_err)?;
         Ok(new)
+    }
+
+    /// The time now as the user's clock shows it.
+    pub fn local_time(&self, format: &str) -> Result<String, String> {
+        self.conn.query_row("SELECT strftime(?1, 'now', 'localtime')", [format], |r| r.get(0)).map_err(|e| e.to_string())
+    }
+
+    // Secrets
+
+    /// Names and values, for `Store::dec_key`.
+    pub fn list_secrets(&self) -> Result<Vec<(String, String)>, String> {
+        let mut stmt = self.conn.prepare("SELECT name, value_enc FROM secrets ORDER BY id").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn save_secret(&self, name: &str, value_enc: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO secrets (name, value_enc) VALUES (?1, ?2) ON CONFLICT(name) DO UPDATE SET value_enc=excluded.value_enc",
+                params![name, value_enc],
+            )
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn delete_secret(&self, name: &str) -> Result<(), String> {
+        self.conn.execute("DELETE FROM secrets WHERE name=?1", params![name]).map(drop).map_err(|e| e.to_string())
     }
 
     // Settings
@@ -790,6 +908,67 @@ mod tests {
         let got: Vec<_> = rows.iter().map(|m| (m.content_enc.as_str(), m.tokens, m.tokens_per_sec, m.cost)).collect();
         assert_eq!(rows.iter().map(|m| m.stage.as_deref()).collect::<Vec<_>>(), [None, Some("plan")]);
         assert_eq!(got, [("old", None, None, None), ("new", Some(42), Some(12.5), Some(0.25))]);
+    }
+
+    #[test]
+    fn older_databases_get_ids_and_a_fixed_order() {
+        let tmp = TempDb::new("ids");
+        {
+            let conn = Connection::open(tmp.path()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversations (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL DEFAULT 'New chat', \
+                 system_prompt_enc TEXT NOT NULL DEFAULT '', provider_id INTEGER, model TEXT, temperature REAL NOT NULL DEFAULT 0.7, created_at INTEGER NOT NULL); \
+                 CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id INTEGER NOT NULL, \
+                 role TEXT NOT NULL, content_enc TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL); \
+                 INSERT INTO conversations (title, created_at) VALUES ('a', 5), ('b', 6); \
+                 INSERT INTO messages (conversation_id, role, content_enc, created_at) VALUES \
+                 (1, 'user', 'one', 100), (2, 'user', 'other', 7), (1, 'assistant', 'two', 90), (1, 'user', 'three', 95), (1, 'assistant', 'four', 110);",
+            )
+            .unwrap();
+        }
+        let texts = |db: &Db| db.list_messages(1).unwrap().into_iter().map(|m| (m.content_enc, m.created_at)).collect::<Vec<_>>();
+        let uids = |db: &Db| -> Vec<String> {
+            let mut stmt = db.conn.prepare("SELECT uid FROM messages UNION ALL SELECT uid FROM conversations").unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        let db = tmp.open();
+        let expected = [("one".to_string(), 100), ("two".into(), 100), ("three".into(), 100), ("four".into(), 110)];
+        assert_eq!(texts(&db), expected);
+        let before = uids(&db);
+        assert_eq!(before.iter().collect::<HashSet<_>>().len(), 7);
+        drop(db);
+        let db = tmp.open();
+        assert_eq!((uids(&db), texts(&db)), (before, expected.into()), "they stay the same");
+
+        // Statements of earlier versions of the app still work, and what is deleted is remembered.
+        db.conn.execute("INSERT INTO conversations (title, created_at) VALUES ('c', 9)", []).unwrap();
+        assert_eq!(db.conn.last_insert_rowid(), 3);
+        assert_eq!(uids(&db).len(), 8);
+        let gone: String = db.conn.query_row("SELECT uid FROM conversations WHERE id=1", [], |r| r.get(0)).unwrap();
+        let start = now_ms();
+        db.delete_conversation(1).unwrap();
+        let (uid, at): (String, i64) = db.conn.query_row("SELECT uid, at FROM deleted", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(uid, gone);
+        // The clock that SQLite reads on Windows only moves every 16 ms.
+        assert!((start - 20..=now_ms()).contains(&at), "{at} {start}");
+        assert!(texts(&db).is_empty());
+    }
+
+    #[test]
+    fn only_real_changes_count_as_an_edit() {
+        let tmp = TempDb::new("edits");
+        let db = tmp.open();
+        let id = db.add_conversation("t", "prompt", "chat").unwrap();
+        let edited = || db.conn.query_row("SELECT edited_at FROM conversations", [], |r| r.get::<_, i64>(0)).unwrap();
+        db.patch_conversation(id, None, None, None, Some("gemma"), Some(0.5), Some("general")).unwrap();
+        let before = edited();
+        db.patch_conversation(id, Some("t"), Some("prompt"), Some(4), Some("gemma"), Some(0.5), Some("general")).unwrap();
+        assert_eq!(edited(), before);
+        db.patch_conversation(id, Some("new"), None, None, None, None, None).unwrap();
+        assert!(edited() > before);
+        let row = &db.list_conversations().unwrap()[0];
+        assert_eq!((row.title.as_str(), row.provider_id, row.model.as_deref(), row.system_prompt.as_str()), ("new", Some(4), Some("gemma"), "prompt"));
     }
 
     #[test]

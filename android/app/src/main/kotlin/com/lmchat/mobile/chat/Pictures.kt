@@ -12,6 +12,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import com.lmchat.mobile.data.Problem
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.nio.ByteBuffer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -23,21 +24,32 @@ object Pictures {
 
     /** The picture as a JPEG file, without the place and time that photos carry. */
     suspend fun load(context: Context, uri: Uri): ByteArray = withContext(Dispatchers.IO) {
-        val picture = try {
-            ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, uri)) { decoder, info, _ ->
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                val longest = maxOf(info.size.width, info.size.height)
-                if (longest > LONGEST_SIDE) {
-                    val scale = LONGEST_SIDE.toFloat() / longest
-                    decoder.setTargetSize((info.size.width * scale).toInt().coerceAtLeast(1), (info.size.height * scale).toInt().coerceAtLeast(1))
-                }
-            }
+        try {
+            prepare(ImageDecoder.createSource(context.contentResolver, uri))
         } catch (_: IOException) {
             throw Problem("This picture could not be opened.")
         } catch (_: SecurityException) {
             throw Problem("This picture could not be opened.")
         }
-        jpeg(if (picture.hasAlpha()) onWhite(picture) else picture)
+    }
+
+    /** Pictures from the computer can be larger than a phone should carry around. */
+    fun smaller(file: ByteArray): ByteArray = if (file.size <= LARGEST_FILE) file else try {
+        prepare(ImageDecoder.createSource(ByteBuffer.wrap(file)))
+    } catch (_: IOException) {
+        file
+    }
+
+    private fun prepare(source: ImageDecoder.Source): ByteArray {
+        val picture = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val longest = maxOf(info.size.width, info.size.height)
+            if (longest > LONGEST_SIDE) {
+                val scale = LONGEST_SIDE.toFloat() / longest
+                decoder.setTargetSize((info.size.width * scale).toInt().coerceAtLeast(1), (info.size.height * scale).toInt().coerceAtLeast(1))
+            }
+        }
+        return jpeg(if (picture.hasAlpha()) onWhite(picture) else picture)
     }
 
     /** For the screen. Null if it can't be read. */
