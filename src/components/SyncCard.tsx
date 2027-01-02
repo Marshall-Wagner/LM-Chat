@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { PairingCode, SyncStatus, onPaired, onSynced, syncForget, syncPair, syncSetOn, syncStatus, syncStopPairing } from '../lib/api';
+import { PairingCode, SyncStatus, onPaired, onSynced, syncForget, syncPair, syncSetKeys, syncSetOn, syncStatus, syncStopPairing } from '../lib/api';
 
 type OnToast = (kind: 'info' | 'ok' | 'warn' | 'err', text: string) => void;
 
@@ -51,9 +51,9 @@ export default function SyncCard({ onToast }: { onToast: OnToast }) {
     <div className="card">
       <h3>Sync with your phone</h3>
       <p style={{ color: 'var(--muted)', marginTop: 0 }}>
-        Keeps chats, translations and your own assistants the same here and in the Android app. Both have to be in the
-        same home network. Everything goes directly from one to the other and is encrypted on the way. Agents, servers
-        and API keys are not synced.
+        Keeps chats, translations and your own assistants the same here and in the Android app, and adds servers that
+        one of them doesn't have yet. Both have to be in the same home network. Everything goes directly from one to
+        the other and is encrypted on the way. Agents are not synced.
       </p>
       <label className="check">
         <input type="checkbox" checked={status.on} disabled={busy} onChange={(e) => run(async () => {
@@ -61,6 +61,10 @@ export default function SyncCard({ onToast }: { onToast: OnToast }) {
           await syncSetOn(e.target.checked);
         })} />
         Let paired phones sync while LM Chat is open
+      </label>
+      <label className="check" title="Anyone who can open LM Chat on the phone can use them there.">
+        <input type="checkbox" checked={status.keys} disabled={busy} onChange={(e) => run(() => syncSetKeys(e.target.checked))} />
+        Also sync the API keys of your servers
       </label>
 
       {status.phones.map((p) => (

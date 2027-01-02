@@ -2,10 +2,12 @@ package com.lmchat.mobile.net;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import java.util.List;
 import org.junit.Test;
 
 public class AddressTest {
@@ -45,6 +47,27 @@ public class AddressTest {
     public void localhostIsThePhone() {
         assertTrue(Address.isThisPhone("http://localhost:1234/v1") && Address.isThisPhone("http://127.0.0.1:1234") && Address.isThisPhone("http://[::1]"));
         assertFalse(Address.isThisPhone("http://192.168.1.20:1234") || Address.isThisPhone("http://localhost.example.com"));
+    }
+
+    @Test
+    public void addressesOfTheComputer() {
+        List<String> computer = List.of("192.168.1.5", "10.0.0.5");
+        for (String address : new String[] {"http://localhost:1234/v1", "http://192.168.1.5:1234", "HTTP://10.0.0.5:1234/v1/", "http://[::1]:1234"}) {
+            assertEquals(address, Address.place("http://127.0.0.1:1234", computer), Address.place(address, computer));
+        }
+        for (String address : new String[] {"http://192.168.1.20:1234", "http://192.168.1.5:11434", "https://192.168.1.5:1234", "http://192.168.1.5:1234/other"}) {
+            assertNotEquals(address, Address.place("http://localhost:1234", computer), Address.place(address, computer));
+        }
+        assertEquals(Address.place("https://API.example.com/v1", computer), Address.place("https://api.example.com:443/", computer));
+
+        assertEquals("http://10.0.0.5:1234/v1", Address.withHost("http://localhost:1234/v1", "10.0.0.5"));
+        assertEquals("http://10.0.0.5", Address.withHost("http://127.0.0.1", "10.0.0.5"));
+        assertEquals("http://10.0.0.5:1234/a:b@c", Address.withHost("http://[::1]:1234/a:b@c", "10.0.0.5"));
+        assertEquals("http://me:secret@10.0.0.5/v1", Address.withHost("http://me:secret@localhost/v1", "10.0.0.5"));
+        assertEquals("http://10.0.0.5?x=:", Address.withHost("http://localhost?x=:", "10.0.0.5"));
+
+        assertTrue(Address.hasPassword("https://me:secret@proxy.example/v1"));
+        assertFalse(Address.hasPassword("https://proxy.example/v1/@me"));
     }
 
     @Test

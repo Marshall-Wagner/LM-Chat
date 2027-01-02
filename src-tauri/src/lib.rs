@@ -18,6 +18,7 @@ mod repeats;
 mod responses;
 mod runs;
 mod sealed;
+mod servers;
 mod spelling;
 mod sync;
 mod terminal;
@@ -1295,6 +1296,7 @@ pub fn run() {
             backup::backup_import,
             sync::sync_status,
             sync::sync_set_on,
+            sync::sync_set_keys,
             sync::sync_pair,
             sync::sync_stop_pairing,
             sync::sync_forget,

@@ -15,7 +15,9 @@ import com.lmchat.mobile.data.RecordWriter
 import com.lmchat.mobile.data.Store
 import com.lmchat.mobile.data.record
 import com.lmchat.mobile.data.rows
+import com.lmchat.mobile.sync.Heard
 import com.lmchat.mobile.sync.PairingCode
+import com.lmchat.mobile.sync.Servers
 import com.lmchat.mobile.sync.Sync
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -267,6 +269,53 @@ class ExchangeTest {
         assertTrue(BitmapFactory.decodeByteArray(smaller, 0, smaller.size).width in 1560..1568)
     }
 
+    private suspend fun Store.servers() = providers().map { Triple(it.name, it.address, connection(it.id).key) }
+
+    /** The same rules as in servers.rs. */
+    @Test
+    fun serversOfAComputer() = runBlocking {
+        var known = emptyMap<String, Heard>()
+        suspend fun sync(vararg sent: Triple<String, String, String?>, hosts: List<String> = listOf("192.168.1.5")): Int {
+            val servers = Servers(one, hosts, known)
+            servers.start()
+            val new = sent.sumOf { (name, address, key) -> servers.take(record("server", "name" to name, "address" to address, "kind" to "lm-studio").apply { key?.let { put("key", it) } }).servers }
+            known = servers.known
+            return new
+        }
+        one.saveProvider(null, "Termux", "http://localhost:8080", "")
+        one.saveProvider(null, "Living room", "http://192.168.1.20:1234", "")
+        val online = one.saveProvider(null, "Mine", "https://api.example.com", "sk-phone")
+        val work = Triple<String, String, String?>("Work", "https://api.example.com/v1", "sk-work")
+        val studio = Triple<String, String, String?>("LM Studio", "http://localhost:1234/v1", null)
+        assertEquals(1, sync(studio, work, Triple("Odd", "nonsense", null)))
+        val mine = listOf(Triple("Termux", "http://localhost:8080", ""), Triple("Living room", "http://192.168.1.20:1234", ""), Triple("Mine", "https://api.example.com", "sk-phone"))
+        assertEquals("it looks like the one in the living room, but is another", mine + Triple("LM Studio", "http://192.168.1.5:1234/v1", ""), one.servers())
+        assertEquals(0, sync(studio, work))
+
+        // The computer has another address now. That is not worth a message.
+        assertEquals(0, sync(studio, work, hosts = listOf("192.168.1.9", "192.168.1.5")))
+        assertEquals("http://192.168.1.9:1234/v1", one.providers().last().address)
+        // Changed on the computer, then only on the phone
+        assertEquals(2, sync(studio.copy(first = "Studio", third = "sk-studio"), work.copy(third = "sk-new"), hosts = listOf("192.168.1.9", "192.168.1.5")))
+        assertEquals(listOf(Triple("Mine", "https://api.example.com", "sk-new"), Triple("Studio", "http://192.168.1.9:1234/v1", "sk-studio")), one.servers().takeLast(2))
+        one.saveProvider(online, "Mine", "https://api.example.com", "sk-own")
+        assertEquals(0, sync(work.copy(third = "sk-new"), work.copy(third = null)))
+        assertEquals("sk-own", one.connection(online).key)
+
+        // One that was deleted here stays away.
+        one.deleteProvider(online)
+        assertEquals(0, sync(work))
+        assertEquals(3, one.providers().size)
+        assertFalse("sk-" in known.toString())
+
+        // For the computer
+        one.saveProvider(null, "Proxy", "https://me:secret@proxy.example", "")
+        suspend fun sent(withKeys: Boolean) = Servers(one, listOf("192.168.1.9"), known).records(withKeys).map { Triple(it.getString("name"), it.getString("address"), if (it.has("key")) it.getString("key") else null) }
+        val living = Triple("Living room", "http://192.168.1.20:1234", null)
+        assertEquals(listOf(living, Triple("Studio", "http://localhost:1234/v1", null)), sent(withKeys = false))
+        assertEquals(listOf(living, Triple("Studio", "http://localhost:1234/v1", "sk-studio"), Triple("Proxy", "https://me:secret@proxy.example", null)), sent(withKeys = true))
+    }
+
     /**
      * With the desktop app's own code. On the PC, start `cargo test serve_for_a_phone -- --ignored --nocapture` in
      * src-tauri, and pass the code that it shows to this test as the argument "code".
@@ -279,13 +328,17 @@ class ExchangeTest {
         val long = "A long message \uD83D\uDE00 ".repeat(20_000)
         val chat = one.add("From the phone", long, "An answer")
         one.addMessage(chat, fromUser = true, "With a picture", listOf(picture))
+        one.saveProvider(null, "Online", "https://api.example.com", "sk-phone")
         val sync = Sync(one, "Test phone")
         val computer = sync.pair(code!!)
         assertEquals(computer, sync.computers().single())
         assertEquals("a code works once", "This code is not valid anymore. Show a new one on the computer.", problem { sync.pair(code) })
 
         val first = sync.sync(computer)
-        assertEquals(Counts(chats = 1, messages = 2) to Counts(chats = 1, messages = 3), first.here to first.there)
+        assertEquals(Counts(chats = 1, messages = 2, servers = 1) to Counts(chats = 1, messages = 3, servers = 1), first.here to first.there)
+        val studio = Triple("LM Studio", "http://10.0.2.2:1234/v1", "sk-computer")
+        assertEquals("localhost on the computer is the computer", studio, one.servers().last())
+        assertEquals(one.providers().last().id, one.find("From the computer").providerId)
         val (question, answer) = one.messages(one.find("From the computer").id)
         assertEquals(listOf("Hello from the computer", "**Hi!**", 3L, 21.5), listOf(question.text, answer.text, answer.tokens, answer.speed))
         assertNotNull(sync.computers().single().last)
@@ -294,7 +347,9 @@ class ExchangeTest {
         // Everything that the phone sent comes back from the computer as it was.
         val other = Sync(two, "Second phone")
         two.saveSecret("computer:${computer.id}", one.secrets().getValue("computer:${computer.id}"))
-        assertEquals(Counts(chats = 2, messages = 5), other.sync(other.computers().single()).here)
+        two.saveSecret("computer:${computer.id}", JSONObject(two.secrets().getValue("computer:${computer.id}")).apply { remove("servers") }.toString())
+        assertEquals(Counts(chats = 2, messages = 5, servers = 2), other.sync(other.computers().single()).here)
+        assertEquals(listOf(studio, Triple("Online", "https://api.example.com/v1", "sk-phone")), two.servers())
         assertEquals(one.content(), two.content())
         assertArrayEquals(picture, two.image(two.messages(two.find("From the phone").id).last().images.single()))
         two.deleteChat(two.find("From the phone").id)

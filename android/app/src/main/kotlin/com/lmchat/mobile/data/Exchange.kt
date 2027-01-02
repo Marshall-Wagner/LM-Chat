@@ -281,8 +281,10 @@ class Exchange(private val store: Store) {
         val createdAt = chat.getLong("created_at")
         val server = chat.textOrNull("server")
         val provider = server?.let {
-            db.rows("SELECT id, address FROM providers ORDER BY id") { row -> row.getLong(0) to store.showOrNull(row.getString(1)).orEmpty() }
-                .firstOrNull { (_, address) -> Address.isSameServer(address, server) }?.first
+            val all = db.rows("SELECT id, address FROM providers ORDER BY id") { row -> row.getLong(0) to store.showOrNull(row.getString(1)).orEmpty() }
+            // The very same address first. Two computers at home can have servers that look alike.
+            val exact = all.find { (_, address) -> Address.place(address, emptyList()) == Address.place(server, emptyList()) }
+            (exact ?: all.find { (_, address) -> Address.isSameServer(address, server) })?.first
         }
         val settings = ContentValues().apply {
             put("title", store.hide(chat.getString("title")))

@@ -244,7 +244,9 @@ Automatic backups are made once a day while LM Chat is open and not locked, if s
 
 On the computer, turn on "Sync with your phone" in the settings and click "Pair a phone". On the phone, open "Sync with a computer" in the settings and scan the picture, or type the code next to it. Windows may ask whether LM Chat may use the network. It has to for this.
 
-Both have to be in the same home network, and LM Chat has to be open on the computer. Chats, translations and your own assistants are synced. Agents, servers, API keys and settings are not.
+Both have to be in the same home network, and LM Chat has to be open on the computer. Chats, translations and your own assistants are synced. Agents and settings are not.
+
+Servers that only one of them has are added to the other one. After that, a new name follows as well, but deleting a server only counts where you do it. A server on the computer itself, such as LM Studio, has the address `localhost` there, and the phone gets the address of the computer instead. For this, the server has to accept connections from the network ("Serve on Local Network" in LM Studio). API keys are only synced if you turn that on in the settings on the computer.
 
 ### System tray
 

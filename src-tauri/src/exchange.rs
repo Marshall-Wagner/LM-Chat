@@ -13,6 +13,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
+use std::net::Ipv4Addr;
 use std::sync::Mutex;
 
 /// Goes up when older versions could no longer read the records.
@@ -29,8 +30,14 @@ const PART: usize = 32 * 1024 * 1024;
 pub enum Record {
     /// The first one in a backup
     Head { version: u32, app: String, device: String, created_at: i64 },
-    /// Without its API key
-    Server { name: String, address: String, kind: String },
+    Server {
+        name: String,
+        address: String,
+        kind: String,
+        /// Its API key. Never in a backup, and only between devices if the user wants that.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
     Persona(Persona),
     /// Its messages follow.
     Chat(Chat),
@@ -124,6 +131,9 @@ pub struct Manifest {
     pub translations: Vec<String>,
     pub personas: Vec<(String, i64)>,
     pub deleted: Vec<(String, i64)>,
+    /// The phone may send its API keys as well.
+    #[serde(default)]
+    pub keys: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -209,18 +219,39 @@ fn deleted_at(conn: &Connection, uid: &str) -> Result<Option<i64>, String> {
     conn.query_row("SELECT at FROM deleted WHERE uid=?1", [uid], |r| r.get(0)).optional().map_err(sql)
 }
 
-/// Whether two addresses lead to the same server. The computer calls itself localhost, which a
-/// phone can't, and the "/v1" at the end is optional on the phone.
+/// The host of an address, and everything else that counts: scheme, port and path. The "/v1" at
+/// the end is optional on the phone.
+fn parts(address: &str) -> Option<(String, String)> {
+    let url = reqwest::Url::parse(address.trim()).ok().filter(|url| ["http", "https"].contains(&url.scheme()))?;
+    let path = url.path().trim_end_matches('/');
+    let path = path.strip_suffix("/v1").unwrap_or(path);
+    Some((url.host_str()?.to_lowercase(), format!("{}:{}{path}", url.scheme(), url.port_or_known_default()?)))
+}
+
+fn is_this_device(host: &str) -> bool {
+    host == "localhost" || host.starts_with("127.") || host == "[::1]"
+}
+
+/// Where an address leads to, as a text to compare. `own` are the addresses of this computer.
+pub fn place(address: &str, own: &[Ipv4Addr]) -> Option<String> {
+    let (host, rest) = parts(address)?;
+    let is_here = is_this_device(&host) || own.iter().any(|ip| ip.to_string() == host);
+    Some(format!("{} {rest}", if is_here { "localhost" } else { &host }))
+}
+
+/// Whether two addresses could lead to the same server. The computer calls itself localhost,
+/// which a phone can't.
 fn same_server(a: &str, b: &str) -> bool {
-    let parts = |address: &str| {
-        let url = reqwest::Url::parse(address.trim()).ok()?;
-        let path = url.path().trim_end_matches('/');
-        let path = path.strip_suffix("/v1").unwrap_or(path).to_string();
-        Some((url.host_str()?.to_lowercase(), (url.scheme().to_string(), url.port_or_known_default(), path)))
-    };
     let (Some((host_a, rest_a)), Some((host_b, rest_b))) = (parts(a), parts(b)) else { return false };
-    let this = |host: &str| host == "localhost" || host.starts_with("127.") || host == "[::1]";
+    let this = is_this_device;
     rest_a == rest_b && (host_a == host_b || (this(&host_a) || this(&host_b)) && prices::is_local(&host_a) && prices::is_local(&host_b))
+}
+
+/// The phone finds out on its own where the interface of a server is.
+pub fn with_version(address: &str) -> String {
+    let address = address.trim();
+    let is_bare = reqwest::Url::parse(address).is_ok_and(|url| url.path() == "/");
+    if is_bare { format!("{}/v1", address.trim_end_matches('/')) } else { address.to_string() }
 }
 
 impl Store {
@@ -390,6 +421,7 @@ impl Store {
             translations: pairs("SELECT uid, 0 FROM translations")?.into_iter().map(|(uid, _)| uid).collect(),
             personas: pairs("SELECT uid, edited_at FROM personas WHERE kind='chat'")?,
             deleted: pairs("SELECT uid, at FROM deleted")?,
+            keys: false,
         })
     }
 
@@ -458,7 +490,11 @@ impl Store {
             .optional()
             .map_err(sql)?;
         let providers = self.db.list_providers()?;
-        let provider = chat.server.as_ref().and_then(|server| providers.iter().find(|p| same_server(&p.base_url, server))).map(|p| p.id);
+        // The very same address first. Another computer at home can have a server like the one here.
+        let provider = chat.server.as_ref().and_then(|server| {
+            let exact = providers.iter().find(|p| parts(server).is_some_and(|parts_of| parts(&p.base_url) == Some(parts_of)));
+            exact.or_else(|| providers.iter().find(|p| same_server(&p.base_url, server))).map(|p| p.id)
+        });
         let id = match local {
             Some((id, edited_at, prompt)) => {
                 if chat.edited_at > edited_at {
@@ -582,10 +618,7 @@ impl Store {
         if self.db.list_providers()?.iter().any(|p| same_server(&p.base_url, address)) || reqwest::Url::parse(address).is_err() {
             return Ok(Counts::default());
         }
-        // The phone finds out on its own where the interface of a server is.
-        let bare = reqwest::Url::parse(address).is_ok_and(|url| url.path() == "/");
-        let address = if bare { format!("{}/v1", address.trim_end_matches('/')) } else { address.to_string() };
-        self.db.add_provider(name, &address, "", kind)?;
+        self.db.add_provider(name, &with_version(address), "", kind)?;
         Ok(Counts { servers: 1, ..Counts::default() })
     }
 }
@@ -600,7 +633,7 @@ pub fn export(state: &Mutex<Store>, head: Record, put: &mut dyn FnMut(&Record) -
         (store.db.list_providers()?, store.persona_records()?, store.db.imported()?, store.chat_ids()?)
     };
     for p in servers {
-        put(&Record::Server { name: p.name, address: p.base_url, kind: p.kind })?;
+        put(&Record::Server { name: p.name, address: p.base_url, kind: p.kind, key: None })?;
         counts.servers += 1;
     }
     for p in personas {
@@ -703,7 +736,7 @@ pub fn merge(state: &Mutex<Store>, from: From, next: &mut dyn FnMut() -> Result<
             Some(Record::Chat(chat)) => open = Some((chat, Vec::new())),
             Some(Record::Persona(p)) => counts.add(store.merge_persona(&p, from)?),
             Some(Record::Translation(t)) => counts.add(store.merge_translation(&t, from)?),
-            Some(Record::Server { name, address, kind }) if from == From::Backup => counts.add(store.merge_server(&name, &address, &kind)?),
+            Some(Record::Server { name, address, kind, .. }) if from == From::Backup => counts.add(store.merge_server(&name, &address, &kind)?),
             Some(Record::Imported { ids }) if from == From::Backup => store.db.remember_imported(&ids)?,
             Some(_) => {}
         }
@@ -985,10 +1018,10 @@ mod tests {
             message("root"),
             message("assistant"),
             Record::Unknown,
-            Record::Server { name: "s".into(), address: "http://evil.example".into(), kind: "x".into() },
+            Record::Server { name: "s".into(), address: "http://evil.example".into(), kind: "x".into(), key: None },
         ];
         let counts = take(&state, From::Device, records);
-        assert_eq!(counts, Counts { chats: 1, messages: 1, ..Counts::default() }, "devices can't send agents or servers");
+        assert_eq!(counts, Counts { chats: 1, messages: 1, ..Counts::default() }, "devices can't send agents, and servers are not handled here");
         let store = state.lock().unwrap();
         let row = &store.db.list_conversations().unwrap()[0];
         assert_eq!((row.temperature, row.persona.as_deref(), row.provider_id), (2.0, None, None));

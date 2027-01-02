@@ -10,6 +10,7 @@ import com.lmchat.mobile.data.RecordWriter
 import com.lmchat.mobile.data.Store
 import com.lmchat.mobile.data.UNREADABLE
 import com.lmchat.mobile.data.record
+import com.lmchat.mobile.data.textOrNull
 import com.lmchat.mobile.data.texts
 import com.lmchat.mobile.sync.SyncChannel.Refused
 import com.lmchat.mobile.sync.SyncChannel.Refused.Reason
@@ -26,7 +27,16 @@ import org.json.JSONException
 import org.json.JSONObject
 
 /** A paired computer, and where it was when it was last reached. */
-data class Computer(val id: String, val name: String, val key: String, val hosts: List<String>, val port: Int, val last: Long?)
+data class Computer(
+    val id: String,
+    val name: String,
+    val key: String,
+    val hosts: List<String>,
+    val port: Int,
+    val last: Long?,
+    /** See [Servers] */
+    val servers: Map<String, Heard> = emptyMap(),
+)
 
 /** What a sync changed on both sides */
 class Synced(val here: Counts, val there: Counts)
@@ -35,7 +45,7 @@ class Synced(val here: Counts, val there: Counts)
 class Unreachable(message: String) : Problem(message)
 
 /**
- * Syncs chats, translations and assistants with the desktop app over the home network. The other side is in sync.rs,
+ * Syncs chats, translations, assistants and servers with the desktop app over the home network. The other side is in sync.rs,
  * where pairing and the encryption are described.
  */
 class Sync(private val store: Store, private val device: String) {
@@ -60,6 +70,9 @@ class Sync(private val store: Store, private val device: String) {
                 json.getJSONArray("hosts").texts(),
                 json.getInt("port"),
                 json.optLong("last").takeIf { it > 0 },
+                json.optJSONObject("servers")?.let { servers ->
+                    servers.keys().asSequence().associateWith { place -> servers.getJSONObject(place).let { Heard(it.textOrNull("name"), it.textOrNull("key")) } }
+                }.orEmpty(),
             )
         } catch (_: JSONException) {
             null
@@ -68,7 +81,14 @@ class Sync(private val store: Store, private val device: String) {
 
     private suspend fun save(computer: Computer) = store.saveSecret(
         COMPUTER + computer.id,
-        JSONObject().put("name", computer.name).put("key", computer.key).put("hosts", JSONArray(computer.hosts)).put("port", computer.port).put("last", computer.last ?: 0).toString(),
+        JSONObject()
+            .put("name", computer.name)
+            .put("key", computer.key)
+            .put("hosts", JSONArray(computer.hosts))
+            .put("port", computer.port)
+            .put("last", computer.last ?: 0)
+            .put("servers", JSONObject(computer.servers.mapValues { (_, heard) -> JSONObject().put("name", heard.name).put("key", heard.key) }))
+            .toString(),
     )
 
     suspend fun forget(computer: Computer) {
@@ -148,15 +168,32 @@ class Sync(private val store: Store, private val device: String) {
                 },
             )
         } ?: throw Unreachable("${computer.name} can't be reached. LM Chat has to be open there with syncing turned on, and both have to be in the same network.")
+        val (ip, port) = host
+        val hosts = (listOf(ip) + (computer.hosts - ip)).take(5)
+        val servers = Servers(store, hosts, computer.servers)
         val result = try {
             channel.use {
                 val writer = RecordWriter(channel.output())
                 val reader = RecordReader(channel.input())
+                servers.start()
                 writer.put(hello(pairs = false))
                 writer.put(exchange.manifest())
                 writer.flush()
                 val theirs = reader.expect("manifest")
-                val here = exchange.applyDeletions(theirs) + exchange.merge(Exchange.From.DEVICE, reader::next)
+                var here = exchange.applyDeletions(theirs)
+                // Servers come first, so that the chats can use them.
+                var first = reader.next()
+                while (first?.getString("t") == "server") {
+                    here += servers.take(first)
+                    first = reader.next()
+                }
+                here += exchange.merge(Exchange.From.DEVICE) {
+                    (first ?: reader.next()).also { record ->
+                        first = null
+                        if (record?.getString("t") == "chat") record.textOrNull("server")?.let { record.put("server", servers.fromHere(it)) }
+                    }
+                }
+                servers.records(withKeys = theirs.optBoolean("keys")).forEach(writer::put)
                 exchange.sendMissing(theirs, writer::put)
                 writer.put(record("done"))
                 writer.flush()
@@ -169,8 +206,7 @@ class Sync(private val store: Store, private val device: String) {
         }
         // Not if the user has removed it in the meantime
         if (COMPUTER + computer.id in store.secrets()) {
-            val (ip, port) = host
-            save(computer.copy(hosts = (listOf(ip) + (computer.hosts - ip)).take(5), port = port, last = System.currentTimeMillis()))
+            save(computer.copy(hosts = hosts, port = port, last = System.currentTimeMillis(), servers = servers.known))
         }
         return result
     }

@@ -1,5 +1,6 @@
 package com.lmchat.mobile.net;
 
+import java.util.Collection;
 import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -89,6 +90,32 @@ public final class Address {
         return sameHost && withoutHost(one).equals(withoutHost(other));
     }
 
+    /**
+     * Where an address leads to, as a text to compare. All addresses of the computer count as the
+     * same: those in {@code computer}, and localhost.
+     */
+    public static String place(String address, Collection<String> computer) {
+        String host = host(address);
+        return (isThisPhone(address) || computer.contains(host) ? "localhost" : host) + " " + withoutHost(address);
+    }
+
+    /** The same address with another host. Only for those without a {@link #problem}. */
+    public static String withHost(String address, String host) {
+        int start = address.indexOf("://") + 3;
+        int end = start;
+        while (end < address.length() && "/?#".indexOf(address.charAt(end)) < 0) {
+            end++;
+        }
+        start = Math.max(start, address.lastIndexOf('@', end - 1) + 1);
+        int colon = address.indexOf(':', Math.max(start, address.lastIndexOf(']', end - 1)));
+        return address.substring(0, start) + host + address.substring(colon < 0 || colon > end ? end : colon);
+    }
+
+    /** Whether there is a name and password in an address. */
+    public static boolean hasPassword(String address) {
+        return afterScheme(address).split("[/?#]", 2)[0].contains("@");
+    }
+
     /** Scheme, port and path */
     private static String withoutHost(String address) {
         String base = withoutSlash(address);
@@ -111,7 +138,8 @@ public final class Address {
         return null;
     }
 
-    private static String host(String address) {
+    /** The computer in an address, without its port. */
+    public static String host(String address) {
         String rest = afterScheme(address.trim().toLowerCase(Locale.ROOT)).split("[/?#]", 2)[0];
         // In http://localhost@example.com, the server is example.com.
         rest = rest.substring(rest.lastIndexOf('@') + 1);

@@ -1,4 +1,4 @@
-// Syncs chats, translations and assistants with the Android app over the home network.
+// Syncs chats, translations, assistants and servers with the Android app over the home network.
 // Nothing goes through a server on the internet.
 //
 // To pair, the phone scans a QR code or the user types the same code. It has the address of
@@ -11,7 +11,8 @@
 use crate::backup::device_name;
 use crate::crypto;
 use crate::db::now_ms;
-use crate::exchange::{self, Counts, From, Record};
+use crate::exchange::{self, Counts, From, Manifest, Record};
+use crate::servers::{Known, Servers, SYNC_KEYS};
 use crate::vault::Store;
 use crate::{in_background, open_keyring, open_keyring_to_read, AppState};
 use rand::RngCore;
@@ -93,6 +94,8 @@ struct Phone {
     name: String,
     key: String,
     last: Option<i64>,
+    #[serde(default)]
+    servers: Known,
 }
 
 // The connection
@@ -262,7 +265,7 @@ fn pair<S: Read + Write>(state: &Mutex<Store>, offer: &Mutex<Option<Offer>>, cha
     channel.flush().map_err(|e| e.to_string())?;
     // The phone has saved it now.
     let Record::Done = channel.next()? else { return Err("Pairing did not work. Try again.".into()) };
-    let phone = Phone { name: name.clone(), key, last: None };
+    let phone = Phone { name: name.clone(), key, last: None, servers: Known::new() };
     state.lock().unwrap().save_secret(&format!("{PHONE}{id}"), &serde_json::to_string(&phone).map_err(|e| e.to_string())?)?;
     channel.put(&Record::Done)?;
     channel.flush().map_err(|e| e.to_string())?;
@@ -273,17 +276,34 @@ fn pair<S: Read + Write>(state: &Mutex<Store>, offer: &Mutex<Option<Offer>>, cha
 fn exchange_all<S: Read + Write>(state: &Mutex<Store>, channel: &mut Channel<S>, secret: &str, phone: Phone) -> Result<Happened, String> {
     let Record::Manifest(theirs) = channel.next()? else { return Err("The phone didn't say what it has.".into()) };
     let mut counts = state.lock().unwrap().apply_deletions(&theirs.deleted)?;
-    let ours = state.lock().unwrap().manifest()?;
-    channel.put(&Record::Manifest(ours))?;
+    let mut servers = Servers::new(&state.lock().unwrap(), phone.servers, own_addresses())?;
+    let (ours, our_servers) = {
+        let store = state.lock().unwrap();
+        (store.manifest()?, servers.records(&store)?)
+    };
+    channel.put(&Record::Manifest(Manifest { keys: servers.with_keys, ..ours }))?;
+    // Before the chats, which use them
+    for server in &our_servers {
+        channel.put(server)?;
+    }
     exchange::send_missing(state, &theirs, &mut |record| channel.put(record))?;
     channel.put(&Record::Done)?;
     channel.flush().map_err(|e| e.to_string())?;
 
-    counts.add(exchange::merge(state, From::Device, &mut || channel.next().map(Some))?);
+    let mut new_servers = Counts::default();
+    counts.add(exchange::merge(state, From::Device, &mut || loop {
+        match channel.next()? {
+            Record::Server { name, address, kind, key } => {
+                new_servers.add(servers.take(&state.lock().unwrap(), &name, &address, &kind, key.as_deref())?);
+            }
+            other => return Ok(Some(other)),
+        }
+    })?);
+    counts.add(new_servers);
     channel.put(&Record::Report { counts })?;
     channel.flush().map_err(|e| e.to_string())?;
 
-    let phone = Phone { last: Some(now_ms()), ..phone };
+    let phone = Phone { last: Some(now_ms()), servers: servers.known, ..phone };
     let store = state.lock().unwrap();
     // Not if it was removed in the meantime
     if store.db.list_secrets()?.iter().any(|(name, _)| name == secret) {
@@ -468,6 +488,8 @@ pub struct PhoneInfo {
 #[derive(Serialize)]
 pub struct SyncStatus {
     on: bool,
+    /// Whether API keys are synced as well
+    keys: bool,
     phones: Vec<PhoneInfo>,
 }
 
@@ -487,7 +509,13 @@ pub async fn sync_status(state: State<'_, AppState>, syncing: State<'_, Syncing>
         });
     }
     let on = syncing.listening.lock().unwrap().is_some();
-    Ok(SyncStatus { on, phones })
+    let keys = store.db.get_setting(SYNC_KEYS)?.as_deref() == Some("1");
+    Ok(SyncStatus { on, keys, phones })
+}
+
+#[tauri::command]
+pub fn sync_set_keys(state: State<AppState>, on: bool) -> Result<(), String> {
+    state.lock().unwrap().db.set_setting(SYNC_KEYS, if on { "1" } else { "0" })
 }
 
 #[tauri::command]
@@ -631,6 +659,9 @@ mod tests {
         };
         let mut counts = phone.lock().unwrap().apply_deletions(&theirs.deleted)?;
         counts.add(exchange::merge(phone, From::Device, &mut || channel.next().map(Some))?);
+        for p in phone.lock().unwrap().db.list_providers()? {
+            channel.put(&Record::Server { name: p.name, address: p.base_url, kind: p.kind, key: theirs.keys.then(|| "sk-phone".into()) })?;
+        }
         exchange::send_missing(phone, &theirs, &mut |r| channel.put(r))?;
         channel.put(&Record::Done)?;
         channel.flush().map_err(|e| e.to_string())?;
@@ -663,6 +694,29 @@ mod tests {
         assert_eq!(phone.lock().unwrap().db.list_messages(2).unwrap()[0].content_enc, long);
         let (_, counts) = computer.meet(|stream| sync(&phone, stream, &id, &key));
         assert_eq!(counts, Ok(Default::default()));
+
+        // A server of the phone comes before the chat that uses it. The phone remembers nothing in this test.
+        {
+            let store = phone.lock().unwrap();
+            let server = store.db.add_provider("Online", "https://api.example.com/v1", "", "openai-compatible").unwrap();
+            let chat = store.db.add_conversation("With a server", "", "chat").unwrap();
+            store.db.patch_conversation(chat, None, None, Some(server), Some("large"), None, None).unwrap();
+            store.db.add_message(chat, "user", "hi").unwrap();
+        }
+        computer.state.lock().unwrap().db.set_setting(SYNC_KEYS, "1").unwrap();
+        let (_, counts) = computer.meet(|stream| sync(&phone, stream, &id, &key));
+        assert_eq!(counts, Ok((Counts::default(), Counts { servers: 1, ..one })));
+        {
+            let store = computer.state.lock().unwrap();
+            let server = store.db.list_providers().unwrap().remove(0);
+            assert_eq!((server.name.as_str(), store.dec_key(&server.api_key_enc).unwrap().as_str()), ("Online", "sk-phone"));
+            assert!(crate::crypto::looks_encrypted(&server.api_key_enc));
+            let chat = store.db.list_conversations().unwrap().into_iter().find(|c| c.title == "With a server").unwrap();
+            assert_eq!(chat.provider_id, Some(server.id));
+            store.db.delete_provider(server.id).unwrap();
+        }
+        let (_, counts) = computer.meet(|stream| sync(&phone, stream, &id, &key));
+        assert_eq!(counts, Ok(Default::default()), "a deleted server stays deleted");
         let secret = computer.state.lock().unwrap().secret(&format!("{PHONE}{}", crypto::hex(&id))).unwrap().unwrap();
         assert!(serde_json::from_str::<Phone>(&secret).unwrap().last.is_some());
 
@@ -765,7 +819,10 @@ mod tests {
         let computer = Computer::new(&tmp);
         {
             let store = computer.state.lock().unwrap();
+            store.db.set_setting(SYNC_KEYS, "1").unwrap();
+            let server = store.db.add_provider("LM Studio", "http://localhost:1234/v1", &store.enc_key("sk-computer").unwrap(), "lm-studio").unwrap();
             let chat = store.db.add_conversation("From the computer", "Be brief.", "chat").unwrap();
+            store.db.patch_conversation(chat, None, None, Some(server), Some("small"), None, None).unwrap();
             store.db.add_message(chat, "user", "Hello from the computer").unwrap();
             store.db.add_reply(chat, "**Hi!**", Some(3), Some(21.5), None, None).unwrap();
         }

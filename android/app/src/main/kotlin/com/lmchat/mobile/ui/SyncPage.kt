@@ -55,8 +55,9 @@ fun SyncPage(app: LmChat, onClose: () -> Unit) = SettingsPage("Sync with a compu
     }
 
     Explanation(
-        "Keeps chats, translations and your own assistants the same here and in LM Chat on your computer. Both have to be in the same home network. " +
-            "Everything goes directly from one to the other and is encrypted on the way. Agents, servers and API keys are not synced.",
+        "Keeps chats, translations and your own assistants the same here and in LM Chat on your computer, and adds servers that one of them doesn't have yet. " +
+            "Both have to be in the same home network. Everything goes directly from one to the other and is encrypted on the way. " +
+            "API keys are only synced if you allow that on the computer. Agents are not synced.",
     )
     val known = computers ?: return@SettingsPage
     for (computer in known) {

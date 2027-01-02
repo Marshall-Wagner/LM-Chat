@@ -474,6 +474,8 @@ export const onBackup = (cb: (e: { problem?: string }) => void): Promise<Unliste
 
 export interface SyncStatus {
   on: boolean;
+  /** Whether API keys are synced as well */
+  keys: boolean;
   phones: { id: string; name: string; last: number | null }[];
 }
 
@@ -488,6 +490,7 @@ export interface PairingCode {
 
 export const syncStatus = () => invoke<SyncStatus>('sync_status');
 export const syncSetOn = (on: boolean) => invoke<void>('sync_set_on', { on });
+export const syncSetKeys = (on: boolean) => invoke<void>('sync_set_keys', { on });
 export const syncPair = () => invoke<PairingCode>('sync_pair');
 export const syncStopPairing = () => invoke<void>('sync_stop_pairing');
 export const syncForget = (id: string) => invoke<void>('sync_forget', { id });
