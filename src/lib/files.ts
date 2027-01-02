@@ -18,9 +18,13 @@ export interface FileContent extends Content {
 export const DOCUMENT_TYPES = '.pdf,.docx,.docm,.xlsx,.xlsm,.csv,.pptx,.pptm';
 export const DOCUMENT_NAMES = 'PDF, Word, Excel, PowerPoint and CSV files';
 
+/** How many pages of a PDF can become pictures. Each costs 1000 tokens or more. */
+export const MAX_PICTURES = 8;
+
 const MAX_SIZE = 200 * 1024 * 1024;
 
 const endingOf = (file: File) => file.name.toLowerCase().match(/\.([a-z]+)$/)?.[1] ?? '';
+export const isPdf = (file: File) => file.type === 'application/pdf' || endingOf(file) === 'pdf';
 
 /** Formats from before 2007, which are something else entirely */
 const OLD: Record<string, string> = { doc: 'docx', xls: 'xlsx', ppt: 'pptx' };
@@ -35,13 +39,20 @@ export async function readDocument(file: File, draws: boolean, onProgress: (text
   if (file.size > MAX_SIZE) throw new Error(`${file.name} is larger than 200 MB.`);
   const bytes = new Uint8Array(await file.arrayBuffer());
   // Loaded when they are needed, because they are large.
-  if (ending === 'pdf' || file.type === 'application/pdf') {
+  if (isPdf(file)) {
     const { readPdf } = await import('./pdf');
     return readPdf(file.name, bytes, draws, (page, count) => onProgress(`Reading ${file.name}, page ${page} of ${count}`));
   }
   const content = ending === 'csv' ? readCsv(bytes) : await readOffice(file.name, ending, bytes);
   if (!content.pages.some(Boolean)) throw new Error(`${file.name} has no text in it.`);
   return { ...content, pictures: [], isScan: false };
+}
+
+/** Pages of a PDF as data URLs, for what can only be seen, such as diagrams */
+export async function drawPages(file: File, numbers: number[], onProgress: (text: string) => void) {
+  onProgress(`Reading ${file.name}`);
+  const { drawPdf } = await import('./pdf');
+  return drawPdf(file.name, new Uint8Array(await file.arrayBuffer()), numbers, (page) => onProgress(`Making a picture of page ${page}`));
 }
 
 async function readOffice(name: string, ending: string, bytes: Uint8Array): Promise<Content> {

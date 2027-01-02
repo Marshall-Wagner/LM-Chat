@@ -851,7 +851,7 @@ async fn agent_send(
     let conv_id = req.conversation_id;
     open_keyring_to_read(&state).await?;
     let (_running, stopper) = runs.begin(conv_id)?;
-    let (model, fallback, image, folder, auto) = {
+    let (model, fallback, pictures, folder, auto) = {
         let store = state.lock().unwrap();
         let provider = find_provider(&store, req.provider_id)?;
         let model = agent::Model {
@@ -864,16 +864,12 @@ async fn agent_send(
             name: req.model.clone(),
         };
         let fallback = agent_fallback(&store, &req)?;
-        // Work on the newest image: attached now, or the latest one in the conversation.
-        let newest = |content: &str| images::split(content).1.last().map(|url| url.to_string());
-        let mut image = newest(user_message);
-        if image.is_none() {
-            image = store
-                .db
-                .list_messages(conv_id)?
-                .iter()
-                .rev()
-                .find_map(|m| newest(&store.dec(&m.content_enc).ok()?));
+        // The newest pictures: attached now, or the latest ones in the conversation.
+        let pictures_in = |content: &str| images::split(content).1.iter().map(|url| url.to_string()).collect::<Vec<_>>();
+        let mut pictures = pictures_in(user_message);
+        if pictures.is_empty() {
+            let earlier = store.db.list_messages(conv_id)?;
+            pictures = earlier.iter().rev().filter_map(|m| store.dec(&m.content_enc).ok()).map(|text| pictures_in(&text)).find(|p| !p.is_empty()).unwrap_or_default();
         }
         let chat = store.db.list_conversations()?.into_iter().find(|c| c.id == conv_id).ok_or("this task was deleted")?;
         let auto = match chat.approval.as_str() {
@@ -887,7 +883,7 @@ async fn agent_send(
             .map(|path| open_folder(&app, &path))
             .transpose()?;
         store.db.add_message(conv_id, "user", &store.enc(user_message)?)?;
-        (model, fallback, image, folder, auto)
+        (model, fallback, pictures, folder, auto)
     };
 
     let mut thinking = false;
@@ -922,7 +918,7 @@ async fn agent_send(
         temperature: req.temperature,
         messages: &req.messages,
         tools: &req.tools,
-        image,
+        pictures,
         folder,
         auto,
         stage: req.stage,

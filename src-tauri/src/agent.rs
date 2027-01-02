@@ -63,8 +63,8 @@ pub struct Task<'a> {
     /// [role, content] pairs; the last one is the new user message.
     pub messages: &'a [(String, String)],
     pub tools: &'a [String],
-    /// Data URL of the image to work on.
-    pub image: Option<String>,
+    /// Data URLs of the newest pictures. Image tools edit the last one.
+    pub pictures: Vec<String>,
     pub folder: Option<Folder>,
     pub auto: Auto,
     pub stage: Stage,
@@ -162,7 +162,7 @@ enum End {
 /// Work on a task. `ask` puts a question to the user and waits for the answer.
 /// Returns why it ended early, if it did.
 pub async fn run(task: Task<'_>, progress: &mut Progress, ask: Ask<'_>, on_event: OnEvent<'_>) -> Result<Option<String>, String> {
-    progress.image = task.image.as_deref().map(images::decode).transpose()?.map(Arc::new);
+    progress.image = task.pictures.last().map(|url| images::decode(url)).transpose()?.map(Arc::new);
     let ended = |end: Result<End, String>, steps: &[String]| match end {
         Ok(End::Done) => Ok(None),
         Ok(End::Stuck(why) | End::Stopped(why)) => Ok(Some(format!("Stopped: {why} Send another message to continue."))),
@@ -527,19 +527,21 @@ fn opening_messages(task: &Task, model: &Model, progress: &Progress, handover: O
         msgs.push(json!({ "role": "system", "content": system.join("\n\n") }));
     }
     let Some(((role, request), history)) = task.messages.split_last() else { return Ok(msgs) };
-    // Only the current image is sent; older versions would just confuse the model.
+    // Only the newest pictures are sent; older versions would just confuse the model.
     msgs.extend(history.iter().map(|(role, content)| images::api_message(role, content, false)));
-    let mut request = match &task.image {
-        Some(_) => images::split(request).0,
-        None => request.clone(),
-    };
+    let mut request = if task.pictures.is_empty() { request.clone() } else { images::split(request).0 };
     if let Some(handover) = handover {
         request.push_str(&format!("\n\n[{handover}]"));
     }
-    match (&task.image, &progress.image) {
-        (_, Some(edited)) if progress.image_edited => request.push_str(&format!("\n\n{}", images::to_markdown(edited)?)),
-        (Some(url), _) => request.push_str(&format!("\n\n![image 1]({url})")),
-        _ => {}
+    match &progress.image {
+        Some(edited) if progress.image_edited => request.push_str(&format!("\n\n{}", images::to_markdown(edited)?)),
+        _ => {
+            // An agent that edits images only gets the one it works on.
+            let skipped = if for_images.is_empty() { 0 } else { task.pictures.len().saturating_sub(1) };
+            for (i, url) in task.pictures.iter().skip(skipped).enumerate() {
+                request.push_str(&format!("\n\n![image {}]({url})", i + 1));
+            }
+        }
     }
     msgs.push(images::api_message(role, &request, model.see_images));
     Ok(msgs)
@@ -609,8 +611,8 @@ mod tests {
 
     #[allow(clippy::too_many_arguments)]
     fn run_stage(
-        replies: Vec<Value>, tools: &[&str], image: Option<String>, folder: Option<Folder>, answers: &[Answer], auto: Auto, fallback: Option<&str>,
-        stage: Stage, messages: &[(String, String)],
+        replies: Vec<Value>, tools: &[&str], pictures: impl IntoIterator<Item = String>, folder: Option<Folder>, answers: &[Answer], auto: Auto,
+        fallback: Option<&str>, stage: Stage, messages: &[(String, String)],
     ) -> Ran {
         let (url, handle) = server(replies);
         let tools: Vec<String> = tools.iter().map(|t| t.to_string()).collect();
@@ -623,7 +625,7 @@ mod tests {
         let result = tauri::async_runtime::block_on(run(
             Task {
                 model: model(&url, "m"), fallback: fallback.map(|name| model(&url, name)), system_prompt: "Edit.", temperature: 0.7,
-                messages, tools: &tools, image, folder, auto, stage,
+                messages, tools: &tools, pictures: pictures.into_iter().collect(), folder, auto, stage,
             },
             &mut progress,
             &ask,
@@ -671,6 +673,20 @@ mod tests {
         assert_eq!(results[1], "Error: There is no tool called hide_area.");
         assert_eq!(requests[0]["messages"][1]["content"][1]["type"], "image_url");
         assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn only_agents_that_edit_get_a_single_picture() {
+        let picture = |width| images::to_markdown(&image::DynamicImage::new_rgb8(width, 10)).unwrap();
+        let pictures: Vec<_> = [20, 30].iter().map(|w| images::split(&picture(*w)).1[0].to_string()).collect();
+        let messages = [("user".to_string(), format!("What is this?\n\n{}\n{}", picture(20), picture(30)))];
+        for (tool, expected) in [("read_file", &pictures[..]), ("crop_image", &pictures[1..])] {
+            let ran = run_stage(vec![json!({ "content": "ok" })], &[tool], pictures.clone(), None, &[], Auto::None, None, Stage::Act, &messages);
+            let content = ran.requests[0]["messages"][1]["content"].as_array().unwrap();
+            assert_eq!(content[0]["text"], "What is this?");
+            let sent: Vec<_> = content[1..].iter().map(|part| part["image_url"]["url"].as_str().unwrap()).collect();
+            assert_eq!(sent, expected, "{tool}");
+        }
     }
 
     #[test]

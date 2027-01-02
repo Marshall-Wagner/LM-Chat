@@ -16,8 +16,8 @@ export function keepDraft(id: number, text: string, images: string[] = [], docum
   else drafts.delete(id);
 }
 
-/** All of them as one text, to keep them while the app is locked. */
-export const packDrafts = () => (drafts.size > 0 ? JSON.stringify([...drafts]) : '');
+/** All of them as one text, to keep them while the app is locked. Files can't be part of that. */
+export const packDrafts = () => (drafts.size > 0 ? JSON.stringify([...drafts], (_, value) => (value instanceof File ? undefined : value)) : '');
 
 export function unpackDrafts(packed: string) {
   if (!packed) return;

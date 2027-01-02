@@ -28,7 +28,7 @@ import {
 } from '../lib/api';
 import { draftOf, keepDraft } from '../lib/drafts';
 import { Doc, chosenPages, writeDocuments } from '../lib/documents';
-import { DOCUMENT_NAMES, DOCUMENT_TYPES, isDocument, readDocument } from '../lib/files';
+import { DOCUMENT_NAMES, DOCUMENT_TYPES, MAX_PICTURES, drawPages, isDocument, isPdf, readDocument } from '../lib/files';
 import { Command, commandsFor, isBuiltIn, parseCommand, typedName } from '../lib/commands';
 import { contextOf, useModels } from '../lib/models';
 import { about, dollars } from '../lib/money';
@@ -115,6 +115,7 @@ export default function ChatView({
   // A deleted assistant leaves its id behind; the chat keeps its prompt.
   const persona = personas.find((p) => p.id === conversation.persona) ?? personas[0];
   const allowedTools = persona.tools ?? tools.filter((t) => !t.needs_folder).map((t) => t.name);
+  const editsImages = mode === 'agent' && tools.some((t) => !t.needs_folder && allowedTools.includes(t.name));
   const usesFolder = mode === 'agent' && tools.some((t) => t.needs_folder && allowedTools.includes(t.name));
   const [editor, setEditor] = useState<{ kind: PersonaRow['kind']; row: PersonaRow | null } | null>(null);
 
@@ -326,10 +327,10 @@ export default function ChatView({
 
     const seeImages = info?.vision !== false;
     if (images.length > 0 && !seeImages) {
-      onToast('warn', `${model} can't see images. ${mode === 'agent' ? 'It can still edit them, but only from your description.' : 'Pick a vision model to ask about this one.'}`);
+      onToast('warn', `${model} can't see images. ${editsImages ? 'It can still edit them, but only from your description.' : 'Pick a vision model to ask about this one.'}`);
     }
-    if (mode === 'agent' && images.length > 1) {
-      onToast('warn', 'Agents edit one image at a time. This one works on the last image you attached.');
+    if (editsImages && images.length > 1) {
+      onToast('warn', 'This agent edits one image at a time. It works on the last one you attached.');
     }
 
     // Models answer better when the question comes after a long text.
@@ -496,8 +497,8 @@ export default function ChatView({
   };
 
   const attachDocument = async (file: File) => {
-    // Agents only look at one image, the one they edit.
-    const canSee = mode === 'chat' && modelInfo?.vision !== false;
+    // Agents that edit images only look at one.
+    const canSee = !editsImages && modelInfo?.vision !== false;
     try {
       const { unit, pages, titles, pictures, isScan } = await readDocument(file, canSee, setReading);
       const scan = `${file.name} has hardly any text, so it is probably a scan.`;
@@ -506,9 +507,28 @@ export default function ChatView({
         const which = pictures.length < pages.length ? `The first ${pictures.length} of its ${pages.length} pages were` : pages.length > 1 ? 'Its pages were' : 'Its page was';
         onToast('info', `${scan} ${which} attached as pictures.`);
       } else if (isScan) {
-        onToast('warn', `${scan} ${mode === 'agent' ? 'Agents can only read text in PDFs. A chat with a model that can see images can read scans.' : 'Pick a model that can see images and attach it again.'}`);
+        onToast('warn', `${scan} ${editsImages ? 'This agent can only read text in PDFs. A chat with a model that can see images can read scans.' : 'Pick a model that can see images and attach it again.'}`);
       }
-      if (pages.some(Boolean)) setDocuments((d) => [...d, { name: file.name, unit, pages, titles, chosen: pages.length > 1 ? `1-${pages.length}` : '1' }]);
+      if (pages.some(Boolean)) setDocuments((d) => [...d, { name: file.name, unit, pages, titles, chosen: pages.length > 1 ? `1-${pages.length}` : '1', file: isPdf(file) ? file : undefined }]);
+    } catch (e) {
+      onToast('err', e instanceof Error ? e.message : String(e));
+    } finally {
+      setReading('');
+    }
+  };
+
+  const attachAsPictures = async (doc: Doc) => {
+    const numbers = chosenPages(doc);
+    if (!doc.file || !numbers) return;
+    if (numbers.length > MAX_PICTURES) {
+      onToast('warn', `Up to ${MAX_PICTURES} pages can be sent as pictures. Type which ones, such as 1-${MAX_PICTURES}.`);
+      return;
+    }
+    try {
+      const pictures = await drawPages(doc.file, numbers, setReading);
+      setAttachments((a) => [...a, ...pictures]);
+      setDocuments((docs) => docs.filter((d) => d.file !== doc.file));
+      if (modelInfo?.vision === false) onToast('warn', `${model} can't see images. Pick a model that can before you send this.`);
     } catch (e) {
       onToast('err', e instanceof Error ? e.message : String(e));
     } finally {
@@ -770,6 +790,7 @@ export default function ChatView({
         model={model}
         onImages={setAttachments}
         onDocuments={setDocuments}
+        onPictures={attachAsPictures}
       />
 
       <div className="composer">

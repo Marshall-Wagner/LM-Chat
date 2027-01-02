@@ -13,6 +13,8 @@ export interface Doc {
   titles?: string[];
   /** Which pages to send, as typed, such as "1-5, 8" */
   chosen: string;
+  /** PDFs only, to send pages as pictures. Gone after LM Chat was locked. */
+  file?: File;
 }
 
 /**

@@ -217,7 +217,7 @@ Type `/` in an agent task to see them. What you type after the name is passed on
 
 | Files | What the model gets |
 | --- | --- |
-| PDF | The text of each page. If there is hardly any, it is probably a scan. Then a model that can see images gets pictures of the first 8 pages, but agents don't |
+| PDF | The text of each page. If there is hardly any, it is probably a scan. Then a model that can see images gets pictures of the first 8 pages. For diagrams and drawings, click "Send as pictures" and up to 8 pages are sent that way |
 | Word (.docx, .docm) | Text, tables, footnotes and text boxes. Not headers, comments, pictures, or numbers that Word adds to lists and headings by itself |
 | Excel (.xlsx, .xlsm) | The values of all sheets, with dates and percentages as such. Not charts and pictures |
 | PowerPoint (.pptx, .pptm) | Text, tables and speaker notes. Not charts, diagrams and pictures |

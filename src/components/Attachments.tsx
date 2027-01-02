@@ -10,12 +10,14 @@ interface Props {
   model: string;
   onImages: (images: string[]) => void;
   onDocuments: (documents: Doc[]) => void;
+  /** Replaces a PDF with pictures of its chosen pages */
+  onPictures: (document: Doc) => void;
 }
 
 const LABELS = { page: 'Pages', slide: 'Slides', sheet: 'Sheets', part: 'Parts' };
 
 /** What is attached to the message that is being typed. */
-export default function Attachments({ images, documents, reading, room, model, onImages, onDocuments }: Props) {
+export default function Attachments({ images, documents, reading, room, model, onImages, onDocuments, onPictures }: Props) {
   if (images.length + documents.length === 0 && !reading) return null;
   const written = writeDocuments(documents, room);
   return (
@@ -52,6 +54,16 @@ export default function Attachments({ images, documents, reading, room, model, o
               <span className="problem">
                 Too long for {model || 'this model'}. {result.last === 0 ? 'There is no room left for it.' : count === 1 ? 'The end is left out.' : `It ends in ${doc.unit} ${result.last} of ${count}.`}
               </span>
+            )}
+            {doc.file && (
+              <button
+                className="small"
+                title="For diagrams, drawings and photos. The model has to be able to see images."
+                disabled={!!reading || !result}
+                onClick={() => onPictures(doc)}
+              >
+                Send as pictures
+              </button>
             )}
             <button className="x" title="Remove" onClick={() => onDocuments(documents.filter((_, j) => j !== i))}>✕</button>
           </div>
