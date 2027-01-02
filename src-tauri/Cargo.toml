@@ -32,7 +32,7 @@ reqwest = { version = "0.12", default-features = false, features = ["charset", "
 futures-util = "0.3.34"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "io-util", "macros", "net", "process", "sync", "time"] }
 rand = "0.8"
-base64 = "0.22"
+base64 = "0.23"
 snow = { version = "0.10", default-features = false, features = ["std", "use-aes-gcm", "use-curve25519", "use-getrandom", "use-sha2"] }
 qrcodegen = "1.8"
 if-addrs = "0.16"

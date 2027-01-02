@@ -2705,7 +2705,7 @@ dependencies = [
  "ab_glyph",
  "aes-gcm",
  "argon2",
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures-util",
  "hkdf 0.12.4",
  "if-addrs",
