@@ -1,6 +1,6 @@
 [package]
 name = "lm-chat"
-version = "0.2.0"
+version = "0.3.0"
 description = "Desktop chat client for OpenAI-compatible servers"
 authors = ["LM Chat contributors"]
 edition = "2024"

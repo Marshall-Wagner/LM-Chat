@@ -12,7 +12,7 @@ Cherry Studio doesn't encrypt chats on disk, and I wanted a similar app that doe
 
 So LM Chat can encrypt your messages with a passphrase, agents ask before each step unless you allow the safe ones, and the app checks how much context the loaded model really has.
 
-This is an early version (0.2.0), made for and tested on Windows 11. A Linux version is in the works and has hardly been tested yet. The Android app is new as well and has only been tried on one phone and on a virtual phone with Android 16 so far. No outside expert has reviewed the encryption or the safety checks yet. The screenshots show the real app with made-up chats.
+This is an early version (0.3.0), made for and tested on Windows 11. A Linux version is in the works and has hardly been tested yet. The Android app is new as well and has only been tried on one phone and on a virtual phone with Android 16 so far. No outside expert has reviewed the encryption or the safety checks yet. The screenshots show the real app with made-up chats.
 
 [What it does](#what-it-does) | [How it is built](#how-it-is-built) | [Getting started](#getting-started) | [Details](#details) | [Known limits](#known-limits)
 
