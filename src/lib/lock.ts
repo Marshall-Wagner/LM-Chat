@@ -6,10 +6,11 @@ import { pauseQueues } from './queue';
 /** Setting with the minutes until the app locks itself. 0 means never. */
 export const LOCK_AFTER = 'lock_after';
 export const DEFAULT_LOCK_AFTER = 15;
-export const LOCK_CHOICES = [5, 15, 30, 60, 0];
+export const LOCK_CHOICES = [5, 10, 15, 30, 60, 0];
 
 /** The same as in vault.rs. */
 export const MIN_PASSPHRASE_LEN = 15;
+export const PASSPHRASE_HINT = `At least ${MIN_PASSPHRASE_LEN} characters, for example four random words`;
 /** Counts characters like the Rust side, where an emoji is one and not two. */
 export const longEnough = (passphrase: string) => [...passphrase].length >= MIN_PASSPHRASE_LEN;
 

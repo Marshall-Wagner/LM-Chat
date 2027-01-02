@@ -28,6 +28,7 @@ class Database(context: Context, name: String?) : SQLiteOpenHelper(
     override fun onCreate(db: SQLiteDatabase) {
         for (table in TABLES) db.execSQL(table)
         addIds(db)
+        db.execSQL("INSERT INTO settings (name, value) VALUES ('$ASK', '1')")
     }
 
     /** Android does this in a transaction. */
@@ -37,6 +38,9 @@ class Database(context: Context, name: String?) : SQLiteOpenHelper(
 
     companion object {
         private const val VERSION = 2
+
+        /** Setting: "1" in a new database, until the user has decided whether to use a passphrase */
+        const val ASK = "ask_encryption"
 
         /** The time in SQL, like `System.currentTimeMillis` */
         private const val NOW = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"

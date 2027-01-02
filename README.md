@@ -264,7 +264,7 @@ LM Chat asks once whether to import if it finds Cherry Studio 2 on the computer.
 
 ### Your data
 
-Everything is stored in a SQLite database on your computer. Unless you turn on encryption under Settings, all of it except the API keys is plaintext. If a Linux system has no keyring, the API keys are too, and Settings tells you so.
+Everything is stored in a SQLite database on your computer. At the first start, LM Chat asks whether you want to encrypt your chats with a passphrase, and you can change that later under Settings. Without one, all of it except the API keys is plaintext. If a Linux system has no keyring, the API keys are too, and Settings tells you so.
 
 The passphrase needs at least 15 characters. Once it is set, LM Chat locks itself after 15 minutes without input, which you can change or turn off. Server addresses, model names, chat titles, names of assistants and commands, agents' folder paths, prices and costs are never encrypted.
 

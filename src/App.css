@@ -632,6 +632,10 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .lock-card input { width: 100%; margin-bottom: 10px; }
 .lock-card button { width: 100%; }
 
+.first-start .lock-card { width: 440px; }
+.lock-card h2 { margin: 0 0 12px; font-size: 16px; }
+.choices { display: flex; gap: 10px; margin-top: 20px; }
+
 .lock-error {
   color: var(--danger);
   font-size: 12px;

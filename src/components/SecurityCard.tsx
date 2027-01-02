@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { ProviderRow, setSetting, vaultChange, vaultDisable, vaultSetup } from '../lib/api';
-import { LOCK_AFTER, LOCK_CHOICES, MIN_PASSPHRASE_LEN, longEnough } from '../lib/lock';
+import { LOCK_AFTER, LOCK_CHOICES, PASSPHRASE_HINT, longEnough } from '../lib/lock';
 
 interface Props {
   encrypted: boolean;
@@ -12,8 +12,6 @@ interface Props {
   onChanged: () => Promise<void>;
   onToast: (kind: 'info' | 'ok' | 'warn' | 'err', text: string) => void;
 }
-
-const NEW_PASSPHRASE = `At least ${MIN_PASSPHRASE_LEN} characters, for example four random words`;
 
 export default function SecurityCard({ encrypted, lockAfter, onLockAfter, providers, onChanged, onToast }: Props) {
   const [newPass, setNewPass] = useState('');
@@ -52,7 +50,7 @@ export default function SecurityCard({ encrypted, lockAfter, onLockAfter, provid
   };
 
   const newField = (
-    <input type="password" aria-label="New passphrase" value={newPass} onChange={(e) => setNewPass(e.target.value)} placeholder={NEW_PASSPHRASE} />
+    <input type="password" aria-label="New passphrase" value={newPass} onChange={(e) => setNewPass(e.target.value)} placeholder={PASSPHRASE_HINT} />
   );
 
   if (!encrypted) {

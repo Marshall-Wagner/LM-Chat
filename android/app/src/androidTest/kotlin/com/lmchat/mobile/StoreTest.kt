@@ -15,6 +15,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -150,6 +151,29 @@ class StoreTest {
     }
 
     @Test
+    fun onlyNewUsersAreAskedAboutAPassphrase() = runBlocking {
+        suspend fun asks(): Boolean {
+            restart()
+            store.open()
+            return store.asks.value
+        }
+        assertTrue(asks())
+        assertTrue("until there is an answer", asks())
+        store.skipPassphrase()
+        assertFalse(store.asks.value)
+        assertFalse(asks())
+
+        clean()
+        assertTrue(asks())
+        problem { store.encrypt("too short") }
+        assertTrue(store.asks.value)
+        store.encrypt(FIRST)
+        assertFalse(store.asks.value)
+        store.stopEncrypting(FIRST)
+        assertFalse(asks())
+    }
+
+    @Test
     fun longMessagesCanBeReadAgain() = runBlocking {
         val long = "A long text with \u00e4 and \uD83D\uDE00. ".repeat(100_000)
         store.encrypt(FIRST)
@@ -193,6 +217,7 @@ class StoreTest {
         old.close()
         restart()
         val chat = store.chats().single()
+        assertFalse("only new users are asked about a passphrase", store.asks.value)
         assertEquals("Old chat" to "small", chat.title to chat.model)
         // The clock went back between the second and the third message.
         assertEquals(listOf("one", "two", "three"), store.messages(chat.id).map { it.text })

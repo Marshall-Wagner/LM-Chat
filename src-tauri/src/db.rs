@@ -173,6 +173,7 @@ impl Db {
         // Overwrite deleted and replaced values instead of leaving them readable
         // in unused parts of the file.
         conn.pragma_update(None, "secure_delete", true).map_err(|e| e.to_string())?;
+        let is_new: bool = conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM sqlite_master)", [], |r| r.get(0)).map_err(|e| e.to_string())?;
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS providers (
@@ -281,6 +282,9 @@ impl Db {
             sort_times(&tx).map_err(|e| e.to_string())?;
         }
         track_changes(&tx).map_err(|e| e.to_string())?;
+        if is_new {
+            tx.execute("INSERT INTO settings (key, value) VALUES (?1, '1')", params![crate::vault::ASK]).map_err(|e| e.to_string())?;
+        }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(Self { conn })
     }

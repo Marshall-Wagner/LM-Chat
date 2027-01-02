@@ -523,6 +523,11 @@ fn vault_status(state: State<AppState>) -> vault::VaultStatus {
 }
 
 #[tauri::command]
+fn vault_skip(state: State<AppState>) -> Result<(), String> {
+    state.lock().unwrap().asked()
+}
+
+#[tauri::command]
 async fn vault_setup(state: State<'_, AppState>, passphrase: String) -> Result<(), String> {
     let passphrase = Zeroizing::new(passphrase);
     open_keyring_to_read(&state).await?;
@@ -1254,6 +1259,7 @@ pub fn run() {
             cherry_choose,
             cherry_import,
             vault_status,
+            vault_skip,
             vault_setup,
             vault_unlock,
             vault_lock,

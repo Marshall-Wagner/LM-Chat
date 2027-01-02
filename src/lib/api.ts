@@ -400,9 +400,14 @@ export function onFallback(cb: (e: FallbackEvent) => void): Promise<UnlistenFn> 
 export interface VaultStatus {
   enabled: boolean;
   unlocked: boolean;
+  /** A new user still has to decide whether to use a passphrase. */
+  ask: boolean;
 }
 
 export const vaultStatus = () => invoke<VaultStatus>('vault_status');
+
+/** The new user doesn't want a passphrase for now. */
+export const vaultSkip = () => invoke<void>('vault_skip');
 
 export const vaultSetup = (passphrase: string) => invoke<void>('vault_setup', { passphrase });
 

@@ -12,6 +12,9 @@ use crate::keychain;
 /// What OWASP recommends if there is no second factor. Vaults made with a shorter one before still open.
 const MIN_PASSPHRASE_LEN: usize = 15;
 
+/// Setting: "1" in a new database, until the user has decided whether to use a passphrase
+pub const ASK: &str = "ask_encryption";
+
 /// Parts that make a passphrase longer but hardly any harder to guess.
 const COMMON_WORDS: [&str; 14] = [
     "password", "passphrase", "passwort", "qwertyuiop", "qwerty", "asdfghjkl", "zxcvbnm", "letmein", "welcome", "iloveyou",
@@ -46,6 +49,8 @@ pub struct Store {
 pub struct VaultStatus {
     pub enabled: bool,
     pub unlocked: bool,
+    /// A new user still has to decide whether to use a passphrase.
+    pub ask: bool,
 }
 
 impl Store {
@@ -166,7 +171,13 @@ impl Store {
         VaultStatus {
             enabled: !matches!(self.key, Key::Off),
             unlocked: !matches!(self.key, Key::Locked),
+            ask: matches!(self.key, Key::Off) && self.db.get_setting(ASK).is_ok_and(|v| v.as_deref() == Some("1")),
         }
+    }
+
+    /// The new user has decided.
+    pub fn asked(&self) -> Result<(), String> {
+        self.db.set_setting(ASK, "0")
     }
 
     /// Enable encryption and encrypt all existing data.
@@ -176,6 +187,7 @@ impl Store {
             return Err("encryption is already enabled".into());
         }
         self.rekey(None, passphrase)?;
+        self.asked()?;
         self.wipe_old_data()
     }
 
@@ -310,6 +322,29 @@ mod tests {
         assert!(crypto::looks_encrypted(&s.db.list_secrets().unwrap()[0].1));
         assert!(crypto::looks_encrypted(&s.db.list_personas().unwrap()[0].system_prompt));
         assert!(crypto::looks_encrypted(&s.db.list_conversations().unwrap()[0].system_prompt));
+    }
+
+    #[test]
+    fn only_new_users_are_asked_and_only_once() {
+        let tmp = TempDb::new("ask");
+        let open = || Store::new(tmp.open()).unwrap();
+        assert!(open().status().ask);
+        assert!(open().status().ask, "until there is an answer");
+        open().asked().unwrap();
+        assert!(!open().status().ask);
+
+        let tmp = TempDb::new("ask-encrypt");
+        let mut s = Store::new(tmp.open()).unwrap();
+        assert!(s.setup("too short").is_err() && s.status().ask);
+        s.setup("maple canyon orbit").unwrap();
+        assert!(!s.status().ask);
+        s.disable("maple canyon orbit").unwrap();
+        assert!(!s.status().ask);
+
+        // Made by an earlier version
+        let tmp = TempDb::new("ask-older");
+        rusqlite::Connection::open(tmp.path()).unwrap().execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);").unwrap();
+        assert!(!Store::new(tmp.open()).unwrap().status().ask);
     }
 
     #[test]

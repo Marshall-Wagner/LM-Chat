@@ -81,6 +81,7 @@ class AppTest {
         app.translator.clear()
         with(app.store) {
             open()
+            skipPassphrase()
             if (vault.value == Vault.LOCKED) unlock(PASSPHRASE)
             if (vault.value == Vault.OPEN) stopEncrypting(PASSPHRASE)
             chats().forEach { deleteChat(it.id) }

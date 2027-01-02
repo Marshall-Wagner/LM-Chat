@@ -46,6 +46,10 @@ class Store(context: Context, name: String? = "lmchat.db") {
     private val vaultState = MutableStateFlow(Vault.UNKNOWN)
     val vault: StateFlow<Vault> = vaultState
 
+    private val askState = MutableStateFlow(false)
+    /** Whether a new user still has to decide about a passphrase. */
+    val asks: StateFlow<Boolean> = askState
+
     private val changeCount = MutableStateFlow(0)
     /** Goes up whenever something was saved or deleted. */
     val changes: StateFlow<Int> = changeCount
@@ -54,7 +58,10 @@ class Store(context: Context, name: String? = "lmchat.db") {
         mutex.withLock {
             try {
                 val db = database.writableDatabase
-                if (vaultState.value == Vault.UNKNOWN) vaultState.value = if (savedVault(db) == null) Vault.OFF else Vault.LOCKED
+                if (vaultState.value == Vault.UNKNOWN) {
+                    askState.value = setting(db, Database.ASK) == "1"
+                    vaultState.value = if (savedVault(db) == null) Vault.OFF else Vault.LOCKED
+                }
                 work(db)
             } catch (e: SQLException) {
                 throw Problem("The database could not be read or changed: ${e.message}")
@@ -176,6 +183,16 @@ class Store(context: Context, name: String? = "lmchat.db") {
         Passphrase.problem(passphrase)?.let { throw Problem(it) }
         if (vaultState.value != Vault.OFF) throw Problem("Encryption is on already.")
         replaceKey(db, null, passphrase)
+        if (askState.value) asked(db)
+        wipeOldValues(db)
+    }
+
+    /** The new user doesn't want a passphrase for now. */
+    suspend fun skipPassphrase() = write(::asked)
+
+    private fun asked(db: SQLiteDatabase) {
+        askState.value = false
+        saveSetting(db, Database.ASK, "0")
     }
 
     suspend fun changePassphrase(old: String, new: String) = write { db ->
@@ -183,6 +200,7 @@ class Store(context: Context, name: String? = "lmchat.db") {
         val keys = checked(db, old)
         replaceKey(db, keys.box(), new)
         keys.box().close()
+        wipeOldValues(db)
     }
 
     suspend fun stopEncrypting(passphrase: String) = write { db ->
@@ -244,8 +262,13 @@ class Store(context: Context, name: String? = "lmchat.db") {
                 })
             }
         }
-        // Old values can still be in unused parts of the file.
+    }
+
+    /** They can still be in unused parts of the file. If this fails, for example because the storage is full, encryption is on all the same. */
+    private fun wipeOldValues(db: SQLiteDatabase) = try {
         db.execSQL("VACUUM")
+    } catch (e: SQLException) {
+        throw Problem("Encryption is on, but old data could not be wiped from the database file: ${e.message}")
     }
 
     // Servers
@@ -422,9 +445,13 @@ class Store(context: Context, name: String? = "lmchat.db") {
 
     // Settings. These are never encrypted.
 
-    suspend fun setting(name: String): String? = read { db -> db.rows("SELECT value FROM settings WHERE name = ?", name) { it.getString(0) }.firstOrNull() }
+    suspend fun setting(name: String): String? = read { setting(it, name) }
 
-    suspend fun saveSetting(name: String, value: String) = write { db ->
+    private fun setting(db: SQLiteDatabase, name: String): String? = db.rows("SELECT value FROM settings WHERE name = ?", name) { it.getString(0) }.firstOrNull()
+
+    suspend fun saveSetting(name: String, value: String) = write { saveSetting(it, name, value) }
+
+    private fun saveSetting(db: SQLiteDatabase, name: String, value: String) {
         db.replaceOrThrow("settings", null, ContentValues().apply { put("name", name); put("value", value) })
     }
 

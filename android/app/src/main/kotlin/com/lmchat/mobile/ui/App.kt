@@ -44,6 +44,7 @@ private enum class Tab(val label: String, val icon: ImageVector) {
 @Composable
 fun App(app: LmChat) = LmChatTheme {
     val vault by app.store.vault.collectAsState()
+    val asks by app.store.asks.collectAsState()
     val covered by app.autoLock.covered.collectAsState()
     val notices = remember { SnackbarHostState() }
     LaunchedEffect(Unit) { app.notices.collect { notices.showSnackbar(it, withDismissAction = true) } }
@@ -53,7 +54,7 @@ fun App(app: LmChat) = LmChatTheme {
                 Vault.UNKNOWN -> {}
                 Vault.LOCKED -> LockScreen(app)
                 // What is typed and opened in there is forgotten when the app is locked.
-                Vault.OFF, Vault.OPEN -> Main(app)
+                Vault.OFF, Vault.OPEN -> if (asks && vault == Vault.OFF) FirstStart(app) else Main(app)
             }
             SnackbarHost(notices, Modifier.align(Alignment.BottomCenter).imePadding().padding(bottom = 80.dp))
             if (covered) Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {}

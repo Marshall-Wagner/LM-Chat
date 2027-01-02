@@ -81,7 +81,7 @@ class AutoLock(
 
     companion object {
         const val NEVER = -1
-        val CHOICES = listOf(0, 1, 5, 15, 60, NEVER)
+        val CHOICES = listOf(0, 1, 5, 10, 15, 60, NEVER)
         private const val DEFAULT = 5
         private const val SETTING = "lock_after"
     }

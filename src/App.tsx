@@ -2,6 +2,7 @@ import { ReactNode, useCallback, useEffect, useState } from 'react';
 import ChatView from './components/ChatView';
 import SettingsView from './components/SettingsView';
 import TranslateView from './components/TranslateView';
+import FirstStart from './components/FirstStart';
 import LockScreen from './components/LockScreen';
 import { ToastStack, useToasts } from './components/Toasts';
 import { PriceFor } from './components/CostsCard';
@@ -33,6 +34,7 @@ import {
   setSetting,
   setStage,
   takeUnsent,
+  vaultSkip,
   vaultStatus,
 } from './lib/api';
 import { keepDraft, unpackDrafts } from './lib/drafts';
@@ -94,7 +96,7 @@ export default function App() {
   const [renaming, setRenaming] = useState<{ id: number; title: string } | null>(null);
   /** What Cherry Studio has, while the user is asked whether to import it. */
   const [cherry, setCherry] = useState<CherryFound | null>(null);
-  /** What was picked in the system tray menu. It waits here while LM Chat is locked. */
+  /** What was picked in the system tray menu. It waits here until LM Chat is open. */
   const [picked, setPicked] = useState<'chat' | 'translate' | null>(null);
   /** The box to put the cursor in after that */
   const [typeIn, setTypeIn] = useState<'chat' | 'translate' | null>(null);
@@ -104,6 +106,7 @@ export default function App() {
   // null until we know whether a passphrase is needed
   const [vault, setVault] = useState<VaultStatus | null>(null);
   const locked = vault && !vault.unlocked;
+  const asking = !!vault?.ask;
   const [lockAfter, setLockAfter] = useState(DEFAULT_LOCK_AFTER);
 
   const { toasts, push, dismiss } = useToasts();
@@ -221,7 +224,7 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (locked !== false || !picked) return;
+    if (locked !== false || asking || !picked) return;
     setPicked(null);
     if (picked === 'translate') {
       show('translate');
@@ -242,7 +245,7 @@ export default function App() {
         onToast('err', String(e));
       }
     })();
-  }, [locked, picked, show, create, refreshConversations, onToast]);
+  }, [locked, asking, picked, show, create, refreshConversations, onToast]);
 
   const change = (id: number, patch: Partial<ConversationRow>) =>
     setConversations((cs) => cs.map((c) => (c.id === id ? { ...c, ...patch } : c)));
@@ -266,8 +269,20 @@ export default function App() {
       <LockScreen
         onUnlock={async (notice) => {
           await takeUnsent().then(unpackDrafts).catch((e) => onToast('err', String(e)));
-          setVault({ enabled: true, unlocked: true });
+          setVault({ enabled: true, unlocked: true, ask: false });
           if (notice) push('warn', notice, 0); // stays until dismissed
+        }}
+      />
+    );
+  }
+
+  if (asking) {
+    return (
+      <FirstStart
+        onEncrypted={refreshVault}
+        onSkip={() => {
+          setVault({ enabled: false, unlocked: true, ask: false });
+          vaultSkip().catch((e) => onToast('err', String(e)));
         }}
       />
     );
