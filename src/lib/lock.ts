@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { vaultLock } from './api';
 import { packDrafts } from './drafts';
+import { pauseQueues } from './queue';
 
 /** Setting with the minutes until the app locks itself. 0 means never. */
 export const LOCK_AFTER = 'lock_after';
@@ -22,7 +23,15 @@ const PLACE = 'place';
  * user will be after unlocking. It must not contain anything private.
  */
 export async function lockApp(place: unknown, force: boolean) {
-  if (!(await vaultLock(packDrafts(), force))) return;
+  // Locking stops replies. That must not send the next message.
+  const goOn = pauseQueues();
+  let isLocked = false;
+  try {
+    isLocked = await vaultLock(packDrafts(), force);
+  } finally {
+    if (!isLocked) goOn();
+  }
+  if (!isLocked) return;
   sessionStorage.setItem(PLACE, JSON.stringify(place));
   window.location.reload();
 }

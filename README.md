@@ -62,6 +62,7 @@ The Android app chats and translates with the same servers. It has assistants, p
 - A title bar in the color of the app, or in one you pick under Settings (Windows 11)
 - Encrypted [backups](#backups), by hand or once a day, that work on Windows, Linux and Android
 - Import of chats and translations from [Cherry Studio 2](#import-from-cherry-studio)
+- A [queue](#queue) for messages you think of while a reply is still being written
 - Speed of each reply, adjustable temperature, image attachments, quoting, and a Stop button that keeps what is there so far
 
 ## How it is built
@@ -212,6 +213,12 @@ Type `/` in an agent task to see them. What you type after the name is passed on
 | `/act` | Switches to Act and carries out the plan |
 
 "+ New command" in the list adds your own.
+
+### Queue
+
+While a reply is being written, there are two buttons next to the message box: Queue and Stop. Queue, or Enter, keeps your message and sends it when the reply is done. You can queue several, for chats and for agents, and edit or remove them while they wait. They go on while you look at another chat.
+
+A queued message is sent with the model and settings the chat has by then. If an agent asks for your approval, the queue waits for your answer. After Stop or an error it is paused until you click Continue. Quitting LM Chat empties it.
 
 ### Documents
 

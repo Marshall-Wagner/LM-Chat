@@ -3,15 +3,12 @@ import {
   Approval,
   ApprovalMode,
   ConversationRow,
-  Mode,
   ModelPrice,
   PersonaRow,
   PlainMessage,
   ProviderRow,
   Stage,
   ToolInfo,
-  agentSend,
-  chatSend,
   chooseFolder,
   getSetting,
   modelPrice,
@@ -22,23 +19,23 @@ import {
   setContextOverride,
   setPlanModel,
   setSetting,
-  setStage,
-  stopReply,
-  trimMessages,
 } from '../lib/api';
-import { draftOf, keepDraft } from '../lib/drafts';
-import { Doc, chosenPages, writeDocuments } from '../lib/documents';
+import { Draft, draftOf, keepDraft } from '../lib/drafts';
+import { Doc, chosenPages } from '../lib/documents';
 import { DOCUMENT_NAMES, DOCUMENT_TYPES, MAX_PICTURES, drawPages, isDocument, isPdf, readDocument } from '../lib/files';
-import { Command, commandsFor, isBuiltIn, parseCommand, typedName } from '../lib/commands';
-import { contextOf, useModels } from '../lib/models';
+import { Command, isBuiltIn, typedName } from '../lib/commands';
+import { contextOf, pickModel, useModels } from '../lib/models';
 import { about, dollars } from '../lib/money';
 import { Persona, toPersona } from '../lib/presets';
+import { Queue, addToQueue, setPaused, takeFromQueue } from '../lib/queue';
 import { Run } from '../lib/runs';
+import { Chat, IMAGES, Meaning, countable, roomForDocuments, sendMessage, understand } from '../lib/send';
 import ApprovalCard from './ApprovalCard';
 import Attachments from './Attachments';
 import CommandMenu from './CommandMenu';
 import MessageText from './MessageText';
 import PersonaEditor from './PersonaEditor';
+import QueueList from './QueueList';
 import Status from './Status';
 import {
   DEFAULT_CONTEXT,
@@ -56,35 +53,30 @@ type Settings = Partial<
 >;
 
 interface Props {
-  mode: Mode;
-  conversation: ConversationRow;
+  chat: Chat;
   messages: PlainMessage[];
   /** Set while a reply is being written here. */
   run?: Run;
+  /** What to send after that */
+  queue?: Queue;
   /** Put the cursor into the message box. */
   typeNow: boolean;
   onTyping: () => void;
   onLoad: (id: number) => void;
-  onStart: (id: number, request: string, before: number, send: () => Promise<void>) => Promise<void>;
+  onStart: (id: number, request: string, before: number, send: () => Promise<void>) => Promise<boolean>;
+  onStop: (id: number) => void;
   onAnswer: (id: number, approval: Approval, choice: 'once' | 'all' | 'no') => void;
   providers: ProviderRow[];
-  /** Built-in ones first, then the user's own. */
-  personas: Persona[];
   /** The user's own slash commands. */
-  commands: PersonaRow[];
+  ownCommands: PersonaRow[];
   tools: ToolInfo[];
   refreshPersonas: () => Promise<void>;
   onChange: (patch: Settings) => void;
+  onStage: (stage: Stage) => Promise<void>;
   /** Opens the settings to look at or change what a model costs. */
   onPrices: (providerId: number, model: string) => void;
   onToast: (kind: 'info' | 'ok' | 'warn' | 'err', text: string) => void;
 }
-
-/** Tokens kept free for the reply: an eighth of the window. */
-const roomForReply = (size: number) => Math.min(8192, Math.max(1024, Math.floor(size / 8)));
-
-/** Tokens for the chat and the reply. An agent also needs room for what it reads. */
-const roomForChat = (size: number, mode: Mode, systemPrompt: string) => Math.max(0, (mode === 'agent' ? Math.floor(size / 2) : size) - estimateTokens(systemPrompt));
 
 const STAGES: { id: Stage; label: string; hint: string }[] = [
   { id: 'plan', label: 'Plan', hint: 'Only looks at your files and writes a plan. Nothing is changed.' },
@@ -92,10 +84,12 @@ const STAGES: { id: Stage; label: string; hint: string }[] = [
 ];
 
 export default function ChatView({
-  mode, conversation, messages: saved, run, typeNow, onTyping, onLoad, onStart, onAnswer, providers, personas, commands: ownCommands, tools, refreshPersonas,
-  onChange, onPrices, onToast,
+  chat, messages: saved, run, queue, typeNow, onTyping, onLoad, onStart, onStop, onAnswer, providers, ownCommands, tools, refreshPersonas,
+  onChange, onStage, onPrices, onToast,
 }: Props) {
-  const sending = !!run;
+  const { conversation, isAgent, personas, persona, editsImages, usesFolder, stage, act, plan, commands } = chat;
+  // The next message of a queue takes a moment to start.
+  const sending = !!run || (!!queue && !queue.paused);
   // While a reply is being written its question may or may not be in the database yet.
   const messages: PlainMessage[] = useMemo(
     () =>
@@ -112,20 +106,8 @@ export default function ChatView({
 
   const [temperature, setTemperature] = useState(conversation.temperature ?? DEFAULT_TEMPERATURE);
   const systemPrompt = conversation.system_prompt;
-  // A deleted assistant leaves its id behind; the chat keeps its prompt.
-  const persona = personas.find((p) => p.id === conversation.persona) ?? personas[0];
-  const allowedTools = persona.tools ?? tools.filter((t) => !t.needs_folder).map((t) => t.name);
-  const editsImages = mode === 'agent' && tools.some((t) => !t.needs_folder && allowedTools.includes(t.name));
-  const usesFolder = mode === 'agent' && tools.some((t) => t.needs_folder && allowedTools.includes(t.name));
   const [editor, setEditor] = useState<{ kind: PersonaRow['kind']; row: PersonaRow | null } | null>(null);
 
-  // Agents that work with files plan and act, each with a model of its own.
-  const stage: Stage = usesFolder ? conversation.stage : 'act';
-  const provided = (id: number | null) => providers.find((p) => p.id === id); // it may have been deleted
-  const act = { provider: provided(conversation.provider_id) ?? providers[0], model: conversation.model ?? '' };
-  const planProvider = provided(conversation.plan_provider_id);
-  // Until the user picks a model for planning, both use the same one.
-  const plan = planProvider ? { provider: planProvider, model: conversation.plan_model ?? '' } : act;
   const twoProviders = usesFolder && plan.provider !== act.provider;
   // LM Studio loads a model for the first message. Only then is the size of its window known.
   const actModels = useModels(act.provider, onToast, sending && act.provider?.kind === 'lm-studio');
@@ -133,9 +115,7 @@ export default function ChatView({
   const choice = (s: Stage) => {
     const { provider, model: wanted } = s === 'plan' ? plan : act;
     const offered = s === 'plan' && twoProviders ? planModels : actModels;
-    // The saved model may not be offered any more.
-    const info = offered.find((m) => m.id === wanted) ?? offered[0];
-    return { provider, offered, info, model: info?.id ?? wanted };
+    return { provider, offered, ...pickModel(offered, wanted) };
   };
   const { provider, offered: models, info: modelInfo, model } = choice(stage);
   const providerId = provider?.id ?? -1;
@@ -145,7 +125,7 @@ export default function ChatView({
   const [documents, setDocuments] = useState(() => draftOf(conversation.id).documents);
   const [reading, setReading] = useState('');
   useEffect(() => keepDraft(conversation.id, input, attachments, documents), [conversation.id, input, attachments, documents]);
-  const hasAttachments = attachments.length + documents.length > 0;
+  const isBoxEmpty = !input.trim() && attachments.length + documents.length === 0;
 
   const [ctxSize, setCtxSize] = useState(DEFAULT_CONTEXT);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -216,11 +196,6 @@ export default function ChatView({
     if (locked) return;
     if (stage === 'plan') savePlan(providerId, m);
     else save({ model: m });
-  };
-
-  const changeStage = async (next: Stage) => {
-    await setStage(conversation.id, next);
-    onChange({ stage: next });
   };
 
   const pickFolder = () =>
@@ -303,81 +278,18 @@ export default function ChatView({
   const spent = saved.reduce((sum, m) => sum + (m.cost ?? 0), 0);
   const pct = ctxSize > 0 ? Math.min(100, Math.round((usedTokens / ctxSize) * 100)) : 0;
   const meterClass = pct >= 95 ? 'over' : pct >= 80 ? 'warn' : '';
-  // A third is kept for questions about them. Otherwise they would be left out of the chat right after the first one.
-  const roomForDocuments = Math.floor(((roomForChat(ctxSize, mode, systemPrompt) - roomForReply(ctxSize)) * 2) / 3);
 
-  /**
-   * Sends a message and starts the reply. With `typed`, that is what the chat shows and
-   * keeps, while the model gets `text`. Returns false if something is missing.
-   */
-  const send = (
-    text: string,
-    { typed, to = stage, look = false, images = [], docs = [] }: { typed?: string; to?: Stage; look?: boolean; images?: string[]; docs?: Doc[] } = {}
-  ) => {
+  /** Returns false if something is missing. */
+  const send = (meaning: Meaning, { images, documents }: Pick<Draft, 'images' | 'documents'> = { images: [], documents: [] }) => {
     if (sending) return false;
-    const { provider, model, info } = choice(to);
-    if (!provider) {
-      onToast('warn', 'Add a provider in Settings first.');
-      return false;
-    }
-    if (!model) {
-      onToast('warn', 'Pick a model first.');
-      return false;
-    }
-
-    const seeImages = info?.vision !== false;
-    if (images.length > 0 && !seeImages) {
-      onToast('warn', `${model} can't see images. ${editsImages ? 'It can still edit them, but only from your description.' : 'Pick a vision model to ask about this one.'}`);
-    }
-    if (editsImages && images.length > 1) {
-      onToast('warn', 'This agent edits one image at a time. It works on the last one you attached.');
-    }
-
-    // Models answer better when the question comes after a long text.
-    const before = writeDocuments(docs, roomForDocuments).map((d) => d?.text);
-    const withAttachments = (words: string) => [...before, words, images.map((a, i) => `![image ${i + 1}](${a})`).join('\n')].filter(Boolean).join('\n\n');
-    const shown = withAttachments(typed ?? text);
-    onStart(conversation.id, shown, messages.length, async () => {
-      try {
-        if (to !== stage) await changeStage(to);
-      } catch (e) {
-        onToast('err', String(e));
-      }
-      const { size } = await contextOf(model, info).catch(() => ({ size: DEFAULT_CONTEXT }));
-      const room = roomForChat(size, mode, systemPrompt);
-      let history: [string, string][] = messages.map((m) => [m.role, m.content]);
-      const keep = await trimMessages([...history.map((h) => h[1]), withAttachments(text)].map(countable), room, roomForReply(size));
-      if (keep.length <= history.length) {
-        const total = history.length;
-        history = history.slice(keep[0]);
-        // Many models want the first message to be from the user.
-        while (history[0]?.[0] === 'assistant') history.shift();
-        onToast('info', `The chat is longer than ${model} can read. The oldest messages were left out (${total - history.length} of ${total}).`);
-      }
-      history.push(['user', withAttachments(text)]);
-
-      const request = {
-        providerId: provider.id,
-        model,
-        conversationId: conversation.id,
-        systemPrompt,
-        temperature,
-        messages: history, // last entry is the new user message; the backend saves it
-        seeImages,
-        contextSize: size,
-      };
-      await (mode === 'agent'
-        ? agentSend({ ...request, tools: allowedTools, stage: look ? 'look' : to, typed: typed === undefined ? undefined : shown })
-        : chatSend(request));
-    });
-    return true;
+    const { provider, model, info } = choice(meaning.to ?? stage);
+    return !!sendMessage({ ...meaning, chat, images, documents, provider, model, info, size: ctxSize, messages }, onStart, onStage, onToast);
   };
 
   // Slash commands
-  const commands = mode === 'agent' ? commandsFor(ownCommands, usesFolder) : [];
   const [picked, setPicked] = useState(0);
   const [menuClosed, setMenuClosed] = useState(false);
-  const started = mode === 'agent' && !menuClosed ? typedName(input) : undefined;
+  const started = isAgent && !menuClosed ? typedName(input) : undefined;
   const matching = started === undefined ? [] : commands.filter((c) => c.name.startsWith(started)).sort((a, b) => Number(b.name === started) - Number(a.name === started));
 
   const type = (text: string) => {
@@ -391,35 +303,29 @@ export default function ChatView({
     inputRef.current?.focus();
   };
 
-  /** Sends what is in the message box. */
+  /** Sends what is in the message box, or puts it into the queue while a reply is being written. */
   const submit = () => {
-    const text = input.trim();
-    if ((!text && !hasAttachments) || reading) return;
-    const wrong = documents.find((d) => !chosenPages(d));
-    if (wrong) {
-      onToast('warn', `Type which ${wrong.unit}s of ${wrong.name} to send, such as 1-${Math.min(5, wrong.pages.length)}.`);
+    if (isBoxEmpty || reading) return;
+    const message: Draft = { text: input, images: attachments, documents };
+    const meaning = understand(message, chat);
+    if (typeof meaning === 'string') {
+      onToast('warn', meaning);
       return;
     }
-    const called = mode === 'agent' ? parseCommand(input) : null;
-    let ok: boolean;
-    if (called) {
-      const command = commands.find((c) => c.name === called.name);
-      if (!command) {
-        onToast('warn', isBuiltIn(called.name) ? `/${called.name} needs an agent that works with files, such as Coder.` : `There is no command /${called.name}. Type / to see all of them.`);
-        return;
-      }
-      if (!command.row && !conversation.folder) {
-        onToast('warn', 'Choose a folder first.');
-        return;
-      }
-      ok = send(command.prompt(called.rest), { typed: text, to: command.stage, look: command.look, images: attachments, docs: documents });
-    } else {
-      ok = send(text, { images: attachments, docs: documents });
-    }
-    if (!ok) return;
+    if (sending) addToQueue(conversation.id, message);
+    else if (!send(meaning, message)) return;
     type('');
     setAttachments([]);
     setDocuments([]);
+  };
+
+  /** Takes a message out of the queue and puts it into the message box. */
+  const editQueued = (message: Draft) => {
+    takeFromQueue(conversation.id, message);
+    type(message.text);
+    setAttachments(message.images);
+    setDocuments(message.documents);
+    inputRef.current?.focus();
   };
 
   const onKey = (e: React.KeyboardEvent) => {
@@ -547,7 +453,7 @@ export default function ChatView({
                 className={stage === id ? 'active' : ''}
                 aria-pressed={stage === id}
                 disabled={sending}
-                onClick={() => changeStage(id).catch((e) => onToast('err', String(e)))}
+                onClick={() => onStage(id).catch((e) => onToast('err', String(e)))}
                 title={`${hint} Uses ${choice(id).model || 'no model yet'}${choice(id).provider ? ` from ${choice(id).provider.name}` : ''}. Plan and Act each remember the provider and model you pick.`}
               >
                 {label}
@@ -594,10 +500,10 @@ export default function ChatView({
             </span>
           ))}
           {persona.row && (
-            <button className="small" disabled={locked} onClick={() => setEditor({ kind: mode, row: persona.row ?? null })}>Edit</button>
+            <button className="small" disabled={locked} onClick={() => setEditor({ kind: conversation.kind, row: persona.row ?? null })}>Edit</button>
           )}
-          <button className="small" disabled={locked} onClick={() => setEditor({ kind: mode, row: null })}>
-            {mode === 'agent' ? '+ New agent' : '+ New assistant'}
+          <button className="small" disabled={locked} onClick={() => setEditor({ kind: conversation.kind, row: null })}>
+            {isAgent ? '+ New agent' : '+ New assistant'}
           </button>
         </div>
 
@@ -717,20 +623,20 @@ export default function ChatView({
       >
         {messages.length === 0 && (
           <div className="empty-state">
-            <div>{mode === 'agent' ? usesFolder ? stage === 'plan' ? 'Say what you want done. You get a plan first, and nothing is changed.' : 'Say what you want done, or type / to see the commands.' : 'Paste a screenshot (Ctrl+V) or click Attach, then say what to change.' : 'Start the conversation.'}</div>
+            <div>{isAgent ? usesFolder ? stage === 'plan' ? 'Say what you want done. You get a plan first, and nothing is changed.' : 'Say what you want done, or type / to see the commands.' : 'Paste a screenshot (Ctrl+V) or click Attach, then say what to change.' : 'Start the conversation.'}</div>
           </div>
         )}
         {messages.map((m, i) => (
           <div key={m.id} className={`msg ${m.role}`}>
             <div className="role-label">{m.role === 'user' ? 'You' : m.stage === 'plan' ? 'Plan' : 'Assistant'}</div>
-            <div className="msg-text"><MessageText content={m.content} style={m.role === 'assistant' ? 'reply' : 'typed'} agent={mode === 'agent'} /></div>
+            <div className="msg-text"><MessageText content={m.content} style={m.role === 'assistant' ? 'reply' : 'typed'} agent={isAgent} /></div>
             {m.role === 'assistant' && (
               <div className="msg-footer">
                 {m.stage === 'plan' && usesFolder && !sending && i === messages.length - 1 && (
                   <button
                     className="small primary"
                     title={`Switches to Act and starts, with ${choice('act').model || 'the model you pick there'}`}
-                    onClick={() => send('Carry out this plan.', { to: 'act' })}
+                    onClick={() => send({ text: 'Carry out this plan.', to: 'act' })}
                   >
                     Carry out this plan
                   </button>
@@ -782,11 +688,21 @@ export default function ChatView({
         )}
       </div>
 
+      {queue && (
+        <QueueList
+          queue={queue}
+          isBoxFull={!isBoxEmpty || !!reading}
+          onContinue={() => setPaused(conversation.id, false)}
+          onEdit={editQueued}
+          onRemove={(message) => takeFromQueue(conversation.id, message)}
+        />
+      )}
+
       <Attachments
         images={attachments}
         documents={documents}
         reading={reading}
-        room={roomForDocuments}
+        room={roomForDocuments(ctxSize, chat)}
         model={model}
         onImages={setAttachments}
         onDocuments={setDocuments}
@@ -819,15 +735,16 @@ export default function ChatView({
             e.preventDefault();
             pickFiles(e.clipboardData.files);
           }}
-          placeholder={mode === 'agent' ? 'Message… (Enter to send, Shift+Enter for newline, / for commands)' : 'Message… (Enter to send, Shift+Enter for newline)'}
+          placeholder={`Message… (Enter to ${sending ? 'queue' : 'send'}, Shift+Enter for newline${isAgent ? ', / for commands' : ''})`}
           rows={1}
         />
         {sending ? (
-          <button className="primary" onClick={() => stopReply(conversation.id).catch((e) => onToast('err', String(e)))}>
-            Stop
-          </button>
+          <>
+            <button onClick={submit} disabled={isBoxEmpty || !!reading} title="Sends this when the reply is done">Queue</button>
+            <button className="primary" onClick={() => onStop(conversation.id)}>Stop</button>
+          </>
         ) : (
-          <button className="primary" onClick={submit} disabled={(!input.trim() && !hasAttachments) || !!reading}>Send</button>
+          <button className="primary" onClick={submit} disabled={isBoxEmpty || !!reading}>Send</button>
         )}
       </div>
 
@@ -892,12 +809,6 @@ function costHint(spent: number, price: ModelPrice | null | undefined, tokens: n
     `Your next message sends about ${tokens.toLocaleString()} tokens, or ${dollars((tokens * price.input) / 1e6)}, plus the reply.`,
   ].join(' ');
 }
-
-/** Attached images, stored in the message text as markdown. */
-const IMAGES = /!\[image \d+\]\(data:image\/[^)]+\)/g;
-
-/** Message text for estimating tokens: an image costs about 1000, not its file size. */
-const countable = (content: string) => content.replace(IMAGES, ' '.repeat(4000));
 
 function fmt(n: number) {
   return n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);

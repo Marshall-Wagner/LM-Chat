@@ -7,6 +7,23 @@ export async function contextOf(model: string, info?: ModelInfo) {
   return own > 0 ? { size: own, own: true } : { size: await detectContextSize(model, info?.context_length), own: false };
 }
 
+/** The models a provider offers. LM Studio can take a moment to respond, so it is asked twice. */
+export async function listModels(provider: ProviderRow) {
+  const ask = async () => fetchModels(provider.base_url, await providerApiKey(provider.id));
+  try {
+    return await ask();
+  } catch {
+    await new Promise((r) => setTimeout(r, 800));
+    return ask();
+  }
+}
+
+/** The saved model may not be offered any more. Then it is the first one. */
+export function pickModel(offered: ModelInfo[], wanted: string) {
+  const info = offered.find((m) => m.id === wanted) ?? offered[0];
+  return { info, model: info?.id ?? wanted };
+}
+
 /**
  * The models a provider offers. Without a provider the last list is kept. They are looked
  * up again whenever `again` changes.
@@ -21,25 +38,18 @@ export function useModels(
   useEffect(() => {
     if (!provider) return;
     let cancelled = false;
-    (async () => {
-      // LM Studio can take a moment to respond, so try twice.
-      let error: unknown;
-      for (let attempt = 0; attempt < 2 && !cancelled; attempt++) {
-        try {
-          const list = await fetchModels(provider.base_url, await providerApiKey(provider.id));
-          if (cancelled) return;
-          setModels(list);
-          listed.current = provider;
-          return;
-        } catch (e) {
-          error = e;
-          await new Promise((r) => setTimeout(r, 800));
-        }
+    listModels(provider).then(
+      (list) => {
+        if (cancelled) return;
+        setModels(list);
+        listed.current = provider;
+      },
+      (error) => {
+        if (cancelled || listed.current === provider) return;
+        setModels([]);
+        onToast('err', `Could not load models from ${provider.name}: ${error instanceof Error ? error.message : String(error)}`);
       }
-      if (cancelled || listed.current === provider) return;
-      setModels([]);
-      onToast('err', `Could not load models from ${provider.name}: ${error instanceof Error ? error.message : String(error)}`);
-    })();
+    );
     return () => {
       cancelled = true;
     };

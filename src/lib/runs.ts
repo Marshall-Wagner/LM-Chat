@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Approval,
   PlainMessage,
@@ -11,7 +11,9 @@ import {
   onFallback,
   onThinking,
   stopAllReplies,
+  stopReply,
 } from './api';
+import { setPaused } from './queue';
 
 type Toast = (kind: 'info' | 'ok' | 'warn' | 'err', text: string) => void;
 
@@ -36,6 +38,9 @@ export interface Run {
  */
 export function useRuns(onToast: Toast) {
   const [runs, setRuns] = useState<Record<number, Run>>({});
+  // The same chats as in `runs`, but always up to date.
+  const busy = useRef(new Set<number>());
+  const isBusy = useCallback((id: number) => busy.current.has(id), []);
   // Only the open chat, to not keep every image in memory.
   const [open, setOpen] = useState<{ id: number; messages: PlainMessage[] } | null>(null);
 
@@ -78,16 +83,23 @@ export function useRuns(onToast: Toast) {
       .catch(() => undefined);
   }, []);
 
+  /** Resolves when the reply is done, to whether the message is part of the chat now. */
   const start = useCallback(
     async (id: number, request: string, before: number, send: () => Promise<void>) => {
       const fresh: Run = {
         since: Date.now(), request, before, text: '', working: true, thinking: false, doing: '', steps: [], approval: null,
       };
+      busy.current.add(id);
       setRuns((all) => ({ ...all, [id]: fresh }));
-      await send().catch((e) => onToast('err', shorten(String(e), 300)));
+      await send().catch((e) => {
+        onToast('err', shorten(String(e), 300));
+        setPaused(id, true);
+      });
       const messages = await listMessages(id).catch(() => null);
       if (messages) setOpen((o) => (o?.id === id ? { id, messages } : o));
+      busy.current.delete(id);
       setRuns(({ [id]: _done, ...rest }) => rest);
+      return !messages || messages.length > before;
     },
     [onToast]
   );
@@ -100,7 +112,16 @@ export function useRuns(onToast: Toast) {
     [onToast]
   );
 
-  return { runs, messages: open?.messages ?? [], load, refresh, start, answer };
+  /** Stops the reply, and the queue as well. */
+  const stop = useCallback(
+    (id: number) => {
+      setPaused(id, true);
+      stopReply(id).catch((e) => onToast('err', String(e)));
+    },
+    [onToast]
+  );
+
+  return { runs, isBusy, messages: open?.messages ?? [], load, refresh, start, stop, answer };
 }
 
 function shorten(s: string, n: number) {

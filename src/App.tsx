@@ -13,6 +13,7 @@ import {
   Mode,
   PersonaRow,
   ProviderRow,
+  Stage,
   ToolInfo,
   VaultStatus,
   addConversation,
@@ -30,6 +31,7 @@ import {
   patchConversation,
   setPlanModel,
   setSetting,
+  setStage,
   takeUnsent,
   vaultStatus,
 } from './lib/api';
@@ -37,7 +39,9 @@ import { keepDraft, unpackDrafts } from './lib/drafts';
 import { listCounts } from './lib/counts';
 import { DEFAULT_LOCK_AFTER, LOCK_AFTER, lockApp, takePlace, useIdleLock } from './lib/lock';
 import { AGENTS, ASSISTANTS, toPersona } from './lib/presets';
+import { clearQueue, useQueues } from './lib/queue';
 import { useRuns } from './lib/runs';
+import { chatOf, useQueueSender } from './lib/send';
 
 type View = Mode | 'translate' | 'settings';
 
@@ -107,7 +111,8 @@ export default function App() {
     (kind: 'info' | 'ok' | 'warn' | 'err', text: string) => push(kind, text),
     [push]
   );
-  const { runs, messages, load: loadMessages, refresh: refreshMessages, start, answer } = useRuns(onToast);
+  const { runs, isBusy, messages, load: loadMessages, refresh: refreshMessages, start, stop, answer } = useRuns(onToast);
+  const queues = useQueues();
 
   const load = useCallback(
     async <T,>(list: () => Promise<T>, set: (rows: T) => void) => {
@@ -142,7 +147,8 @@ export default function App() {
       }),
     [view, open, load, onToast]
   );
-  useIdleLock(vault?.enabled && vault.unlocked ? lockAfter : 0, Object.values(runs).some((r) => !r.approval), lock);
+  const isWriting = Object.values(runs).some((r) => !r.approval) || Object.entries(queues).some(([id, queue]) => !queue.paused && !runs[Number(id)]);
+  useIdleLock(vault?.enabled && vault.unlocked ? lockAfter : 0, isWriting, lock);
 
   useEffect(() => {
     if (locked !== false) return;
@@ -238,6 +244,22 @@ export default function App() {
     })();
   }, [locked, picked, show, create, refreshConversations, onToast]);
 
+  const change = (id: number, patch: Partial<ConversationRow>) =>
+    setConversations((cs) => cs.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+  const changeStage = async (id: number, stage: Stage) => {
+    await setStage(id, stage);
+    change(id, { stage });
+  };
+  const ownCommands = personas.filter((p) => p.kind === 'command');
+  const findChat = (id: number) => {
+    const conversation = conversations.find((c) => c.id === id);
+    if (!conversation) return undefined;
+    const { kind } = conversation;
+    const choices = [...(kind === 'agent' ? AGENTS : ASSISTANTS), ...personas.filter((p) => p.kind === kind).map(toPersona)];
+    return chatOf(conversation, choices, ownCommands, tools, providers);
+  };
+  useQueueSender(queues, runs, isBusy, findChat, start, changeStage, onToast);
+
   if (locked === null) return <ToastStack toasts={toasts} onDismiss={dismiss} />;
   if (locked) {
     return (
@@ -253,9 +275,9 @@ export default function App() {
 
   const mode: Mode = view === 'agent' ? 'agent' : 'chat';
   const text = TEXT[mode];
-  const builtIn = mode === 'agent' ? AGENTS : ASSISTANTS;
   const listed = conversations.filter((c) => c.kind === mode);
   const active = listed.find((c) => c.id === open[mode]) ?? null;
+  const chat = active && findChat(active.id);
   const select = (id: number | null) => setOpen((o) => ({ ...o, [mode]: id }));
 
   const createHere = async () => {
@@ -276,7 +298,7 @@ export default function App() {
     if (!title || title === conversations.find((c) => c.id === id)?.title) return;
     try {
       await patchConversation(id, { title });
-      setConversations((cs) => cs.map((c) => (c.id === id ? { ...c, title } : c)));
+      change(id, { title });
     } catch (e) {
       onToast('err', String(e));
     }
@@ -288,6 +310,7 @@ export default function App() {
       await deleteConversation(c.id);
       setConversations((cs) => cs.filter((x) => x.id !== c.id));
       keepDraft(c.id, '');
+      clearQueue(c.id);
       if (active?.id === c.id) select(null);
     } catch (e) {
       onToast('err', String(e));
@@ -356,6 +379,9 @@ export default function App() {
                     title={runs[c.id].approval ? 'Waiting for your approval' : 'Working'}
                   />
                 )}
+                {!runs[c.id] && queues[c.id]?.paused && active?.id !== c.id && (
+                  <span className="waiting-dot" title="Its queue is paused" />
+                )}
                 {renaming?.id !== c.id && (
                   <button
                     className="small rename"
@@ -404,24 +430,25 @@ export default function App() {
                 onToast={onToast}
               />
             </ErrorBoundary>
-          ) : active ? (
-            <ErrorBoundary name={text.heading} key={active.id}>
+          ) : chat ? (
+            <ErrorBoundary name={text.heading} key={chat.conversation.id}>
               <ChatView
-                mode={mode}
-                conversation={active}
+                chat={chat}
                 messages={messages}
-                run={runs[active.id]}
+                run={runs[chat.conversation.id]}
+                queue={queues[chat.conversation.id]}
                 typeNow={typeIn === mode}
                 onTyping={onTypeIn}
                 onLoad={loadMessages}
                 onStart={start}
+                onStop={stop}
                 onAnswer={answer}
                 providers={providers}
-                personas={[...builtIn, ...personas.filter((p) => p.kind === mode).map(toPersona)]}
-                commands={personas.filter((p) => p.kind === 'command')}
+                ownCommands={ownCommands}
                 tools={tools}
                 refreshPersonas={refreshPersonas}
-                onChange={(patch) => setConversations((cs) => cs.map((c) => (c.id === active.id ? { ...c, ...patch } : c)))}
+                onChange={(patch) => change(chat.conversation.id, patch)}
+                onStage={(stage) => changeStage(chat.conversation.id, stage)}
                 onPrices={(providerId, model) => {
                   show('settings');
                   setPriceFor({ providerId, model });
